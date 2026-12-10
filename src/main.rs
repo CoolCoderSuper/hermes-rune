@@ -1,0 +1,36 @@
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+#[cfg(windows)]
+mod browser;
+mod gateway;
+mod model_options;
+mod sidebar_state;
+mod transcript;
+mod ui;
+
+fn main() {
+    #[cfg(windows)]
+    rune::set_app_icon_resource(1);
+    #[cfg(not(windows))]
+    if let Err(error) = rune::set_app_icon(ui::APP_ICON) {
+        eprintln!("Hermes app icon: {error}");
+    }
+
+    rune::App::new(rune::AppSpec {
+        fonts: rune_theme_opencode::FONTS,
+        families: ("Inter", "OpenMono"),
+        setup: Some(app::setup),
+        poll: Some(app::poll),
+        on_key: Some(app::on_key),
+        ..rune::AppSpec::new(
+            "Hermes Desktop",
+            (1260.0, 820.0),
+            app::Desktop::new,
+            ui::view,
+        )
+    })
+    .titlebar(rune::Titlebar::new(ui::TITLEBAR_HEIGHT))
+    .maximized(true)
+    .run();
+}
