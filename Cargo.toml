@@ -14,7 +14,7 @@ tungstenite = { version = "0.28", default-features = false, features = ["handsha
 uuid = { version = "1", features = ["v4"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
 rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740", default-features = false, features = ["accessibility", "dbus", "hunspell", "metal-backend", "svg", "x11"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740", default-features = false, features = ["accessibility", "dbus", "hunspell", "metal-backend", "native-file-dialog", "svg", "x11"] }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
 opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "8cf24d458aada92f6ddec0d22b535707919b1f1c" }
 session-view = { path = "vendor/session-view" }
@@ -23,7 +23,8 @@ session-view = { path = "vendor/session-view" }
 pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 url = "2.5"
 webview2-com = "0.39.1"
-windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-registry = "0.6"
+windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", "Win32_System_Com", "Win32_System_SystemInformation", "Win32_UI_HiDpi", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(windows)'.build-dependencies]
 winresource = "0.1"

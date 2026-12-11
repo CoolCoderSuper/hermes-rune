@@ -23,6 +23,17 @@ pub struct Connection {
 }
 
 impl Connection {
+    #[cfg(all(test, windows))]
+    pub fn for_test() -> (Self, Receiver<Value>) {
+        let (outgoing, commands) = mpsc::channel();
+        let connection = Self {
+            outgoing: Some(outgoing),
+            events: mpsc::channel().1,
+            stopped: mpsc::channel().1,
+        };
+        (connection, commands)
+    }
+
     pub fn start(wake: Waker) -> Self {
         let (outgoing, commands) = mpsc::channel();
         let (incoming, events) = mpsc::channel();

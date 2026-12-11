@@ -3,6 +3,8 @@
 Hermes Rune is desktop client for Hermes that isn't buns.
 Blazingly fast and built with [Rune](https://github.com/anomalyco/rune).
 
+![Hermes Rune](assets/screenshot.png)
+
 ## Scope
 
 This app is not designed to be at feature parity with the official desktop app.

@@ -74,7 +74,30 @@ pub enum Turn {
     Stopping,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContextUsage {
+    pub used: u64,
+    pub limit: u64,
+    pub estimated: bool,
+}
+
+impl ContextUsage {
+    fn parse(usage: &Value) -> Option<Self> {
+        let limit = usage["context_max"].as_u64().filter(|n| *n > 0)?;
+        Some(Self {
+            used: usage["context_used"].as_u64()?.min(limit),
+            limit,
+            estimated: usage["context_estimated"] == true,
+        })
+    }
+
+    pub fn percent(self) -> usize {
+        (100.0 * self.used as f64 / self.limit as f64).round() as usize
+    }
+}
+
 pub struct Chat {
+    pub usage: Option<ContextUsage>,
     stored_id: String,
     runtime_id: String,
     source: ChatSource,
@@ -98,12 +121,51 @@ pub struct PastedImage {
 struct ComposerDraft {
     edit: TextEdit,
     images: Vec<PastedImage>,
+    files: Vec<PathBuf>,
     image_reads: Vec<Uuid>,
 }
 
+#[derive(Default)]
+struct Uploaded {
+    images: Vec<Value>,
+    references: Vec<String>,
+}
+
 impl ComposerDraft {
+    fn has_attachments(&self) -> bool {
+        !self.images.is_empty() || !self.files.is_empty()
+    }
+
+    fn attach(&mut self, path: &Path) -> Result<(), String> {
+        if !path.is_file() {
+            return Err(format!("Cannot attach {}", path.display()));
+        }
+        let extension = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .unwrap_or_default();
+        if let Some(mime) = transcript::image_mime(extension) {
+            let extension = mime.strip_prefix("image/").unwrap();
+            if path.metadata().map_err(|e| e.to_string())?.len() > 25 * 1024 * 1024 {
+                return Err("Images must be 25 MB or smaller.".into());
+            }
+            let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+            Desktop::add_image(self, bytes.into(), extension)?;
+            if let Some(image) = self.images.last_mut() {
+                image.attachment.name = path
+                    .file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned();
+            }
+        } else if !self.files.iter().any(|file| file == path) {
+            self.files.push(path.to_owned());
+        }
+        Ok(())
+    }
+
     fn has_content(&self) -> bool {
-        !self.edit.text.trim().is_empty() || !self.images.is_empty()
+        !self.edit.text.trim().is_empty() || self.has_attachments()
     }
 }
 
@@ -145,6 +207,7 @@ enum Request {
         draft: ComposerDraft,
     },
     TranscriptPreview(String),
+    ContextBreakdown(String),
     Snapshot {
         requested: String,
         events: Vec<Value>,
@@ -161,10 +224,10 @@ enum Request {
         draft: ComposerDraft,
         steering_generation: Option<u64>,
     },
-    UploadImage {
+    UploadAttachment {
         session: String,
         draft: ComposerDraft,
-        uploaded: Vec<Value>,
+        uploaded: Uploaded,
     },
     Interrupt {
         session: String,
@@ -203,7 +266,18 @@ pub struct Desktop {
     pub opening_talk: Option<Transcript>,
     draft: ComposerDraft,
     pub search: TextEdit,
+    pub find: crate::find::Find,
     pub history: Vec<HistoryItem>,
+    pub unread_count: usize,
+    pub unread_only: bool,
+    draft_ids: HashSet<String>,
+    focused: bool,
+    unseen_reply: Option<String>,
+    main_window: Option<rune::WindowHandle>,
+    #[cfg(windows)]
+    pub app_handle: Option<rune::AppHandle<Desktop>>,
+    #[cfg(windows)]
+    notification_target: Option<String>,
     pub history_cursor: Option<String>,
     pub history_loading: bool,
     local_history: bool,
@@ -232,6 +306,8 @@ pub struct Desktop {
     profile_speed: Option<Speed>,
     pub permissions: VecDeque<Permission>,
     saved_drafts: HashMap<String, ComposerDraft>,
+    draft_db: Option<rusqlite::Connection>,
+    save_due: Option<f64>,
     background_chats: HashMap<String, Box<Chat>>,
     recent_transcripts: VecDeque<Transcript>,
     pin_lookup_results: HashMap<String, Option<String>>,
@@ -259,7 +335,18 @@ impl Desktop {
             opening_talk: None,
             draft: ComposerDraft::default(),
             search: TextEdit::new(""),
+            find: Default::default(),
             history: Vec::new(),
+            unread_count: 0,
+            unread_only: false,
+            draft_ids: HashSet::new(),
+            focused: true,
+            unseen_reply: None,
+            main_window: None,
+            #[cfg(windows)]
+            app_handle: None,
+            #[cfg(windows)]
+            notification_target: None,
             history_cursor: None,
             history_loading: false,
             local_history: false,
@@ -288,6 +375,8 @@ impl Desktop {
             profile_speed: None,
             permissions: VecDeque::new(),
             saved_drafts: HashMap::new(),
+            draft_db: None,
+            save_due: None,
             background_chats: HashMap::new(),
             recent_transcripts: VecDeque::new(),
             pin_lookup_results: HashMap::new(),
@@ -319,7 +408,7 @@ impl Desktop {
     fn disconnect(&mut self, reason: String) {
         for (_, operation) in std::mem::take(&mut self.pending) {
             match operation {
-                Request::Create { draft } | Request::UploadImage { draft, .. } => {
+                Request::Create { draft } | Request::UploadAttachment { draft, .. } => {
                     self.restore_draft(draft)
                 }
                 // A submit can have reached Hermes before its acknowledgement was lost.
@@ -329,7 +418,7 @@ impl Desktop {
         }
         self.link = Link::Offline(reason);
         self.connection = None;
-        self.profile_home = None;
+        // Retain the profile for offline drafts and detect profile changes on reconnect.
         self.sidebar_db = None;
         self.local_history = false;
         self.history_aliases.clear();
@@ -442,6 +531,7 @@ impl Desktop {
             }
             draft.push_str(&notes);
             self.draft.edit = TextEdit::new(draft);
+            self.save_due = Some(self.clock);
             for bytes in images {
                 let number = self.draft.images.len() + 1;
                 match Self::add_image(&mut self.draft, bytes.into(), "png") {
@@ -459,6 +549,14 @@ impl Desktop {
                 tx.focus("composer-input", false);
             }
         }
+    }
+
+    pub fn toggle_unread(&mut self, tx: &mut Tx) {
+        self.sidebar = true;
+        self.unread_only = !self.unread_only;
+        self.history_menu = None;
+        tx.scroll_to_y("history-scroll", 0.0);
+        self.refresh_history();
     }
 
     pub fn history(&mut self, append: bool) {
@@ -479,7 +577,7 @@ impl Desktop {
             if let Some(page) = self
                 .sidebar_db
                 .as_ref()
-                .and_then(|db| sidebar_state::history_page(db, &query, offset))
+                .and_then(|db| sidebar_state::history_page(db, &query, offset, self.unread_only))
             {
                 self.local_history = true;
                 self.history_query = query;
@@ -558,6 +656,95 @@ impl Desktop {
         );
     }
 
+    pub fn window_focus(&mut self, focused: bool, _: &mut Tx) {
+        self.focused = focused;
+        if focused
+            && let Some(id) = self.unseen_reply.take()
+            && self.active_session_id() == Some(&id)
+        {
+            self.write_sidebar_flag(&id, SidebarFlag::Unread, false, true);
+        }
+    }
+
+    pub fn bind_window(&mut self, window: rune::WindowHandle) {
+        self.main_window = Some(window);
+        self.update_badge();
+    }
+
+    fn update_badge(&self) {
+        if let Some(window) = &self.main_window {
+            let count = self.unread_count;
+            window.set_taskbar(
+                rune::Taskbar::new().badge(count as u32, format!("{count} unread chats")),
+            );
+        }
+    }
+
+    fn update_unread(&mut self) {
+        let count = self
+            .sidebar_db
+            .as_ref()
+            .and_then(sidebar_state::unread_count)
+            .unwrap_or_else(|| self.history.iter().filter(|item| item.unread).count());
+        if self.unread_count != count {
+            self.unread_count = count;
+            self.update_badge();
+        }
+    }
+
+    #[cfg(windows)]
+    fn notify_completion(&self, id: &str, data: &Value) {
+        let title = self
+            .history
+            .iter()
+            .find(|entry| entry.id == id)
+            .map_or("Hermes Rune", |entry| entry.title.as_str());
+        let failed = data["error"]
+            .as_str()
+            .is_some_and(|error| !error.is_empty());
+        let Some(handle) = self.app_handle.clone() else {
+            return;
+        };
+        let id = id.to_owned();
+        let profile = self.profile_home.clone();
+        let activate = move || {
+            let id = id.clone();
+            let profile = profile.clone();
+            handle.update(move |app, _| {
+                if app.profile_home != profile {
+                    return;
+                }
+                if let Some(window) = &app.main_window {
+                    window.focus();
+                }
+                app.notification_target = Some(id);
+                if matches!(app.link, Link::Offline(_)) {
+                    app.connect();
+                }
+            });
+        };
+        if let Err(error) = crate::notifications::completed(title, failed, activate) {
+            eprintln!("Windows notification: {error}");
+        }
+    }
+
+    // Delay navigation until an in-flight send has finished using the current draft.
+    #[cfg(windows)]
+    fn follow_notification(&mut self) -> bool {
+        if !matches!(self.link, Link::Connected) || self.switching_blocked() {
+            return false;
+        }
+        let Some(id) = self.notification_target.take() else {
+            return false;
+        };
+        let id = self.history_aliases.get(&id).cloned().unwrap_or(id);
+        if self.browser.open && !self.browser.detached() {
+            self.browser.hide();
+        }
+        self.select(&id);
+        true
+    }
+
     fn mark_open_chat_read(&mut self, id: &str) {
         let item = self.history.iter().find(|item| item.id == id);
         let unread = self.sidebar_flags(id).map_or_else(
@@ -633,7 +820,7 @@ impl Desktop {
                 operation,
                 Request::Create { .. }
                     | Request::Prompt { .. }
-                    | Request::UploadImage { .. }
+                    | Request::UploadAttachment { .. }
                     | Request::SwitchModel { .. }
                     | Request::SetEffort { .. }
                     | Request::SetSpeed { .. }
@@ -659,25 +846,131 @@ impl Desktop {
         }
     }
 
+    fn set_profile(&mut self, profile: Option<PathBuf>) {
+        if self.profile_home == profile {
+            return;
+        }
+        if self.profile_home.is_some() {
+            #[cfg(windows)]
+            {
+                self.notification_target = None;
+            }
+            self.save_draft();
+            self.saved_drafts.clear();
+            self.draft = ComposerDraft::default();
+            self.save_due = None;
+        }
+        self.profile_home = profile;
+        self.draft_db = self.profile_home.as_ref().and_then(|home| {
+            let db = rusqlite::Connection::open(home.join("rune-drafts.db")).ok()?;
+            db.busy_timeout(Duration::from_millis(50)).ok()?;
+            db.execute_batch(
+                "CREATE TABLE IF NOT EXISTS drafts (chat TEXT PRIMARY KEY, body TEXT NOT NULL)",
+            )
+            .ok()?;
+            Some(db)
+        });
+        self.draft_ids.clear();
+        if let Some(db) = &self.draft_db
+            && let Ok(mut stmt) = db.prepare("SELECT chat FROM drafts WHERE length(trim(body)) > 0")
+            && let Ok(ids) = stmt.query_map([], |row| row.get::<_, String>(0))
+        {
+            self.draft_ids.extend(ids.flatten());
+        }
+        if self.save_due.is_none() && self.draft.edit.text.is_empty() {
+            self.draft.edit = self.load_text(self.active_session_id().unwrap_or_default());
+        }
+    }
+
+    pub fn has_draft(&self, id: &str) -> bool {
+        if self.active_session_id().unwrap_or_default() == id {
+            self.draft.has_content()
+        } else if let Some(draft) = self.saved_drafts.get(id) {
+            draft.has_content()
+        } else {
+            self.draft_ids.contains(id)
+        }
+    }
+
+    fn load_text(&self, id: &str) -> TextEdit {
+        let body = self
+            .draft_db
+            .as_ref()
+            .and_then(|db| {
+                db.query_row("SELECT body FROM drafts WHERE chat = ?", [id], |row| {
+                    row.get::<_, String>(0)
+                })
+                .ok()
+            })
+            .unwrap_or_default();
+        TextEdit::new(body)
+    }
+
+    pub fn draft_changed(&mut self, tx: &mut Tx) {
+        self.save_due = Some(self.clock + 0.4);
+        tx.wake_after(Duration::from_millis(400));
+    }
+
+    fn save_draft(&mut self) {
+        if self.save_due.take().is_none() {
+            return;
+        }
+        let Some(db) = &self.draft_db else {
+            return;
+        };
+        let id = self.active_session_id().unwrap_or_default();
+        let text = self.draft.edit.text.as_str();
+        let result = if text.is_empty() {
+            db.execute("DELETE FROM drafts WHERE chat = ?", [id])
+        } else {
+            db.execute(
+                "INSERT OR REPLACE INTO drafts(chat, body) VALUES (?, ?)",
+                [id, text],
+            )
+        };
+        if let Err(error) = result {
+            eprintln!("Saving draft: {error}");
+        } else if text.trim().is_empty() {
+            let id = id.to_owned();
+            self.draft_ids.remove(&id);
+        } else {
+            self.draft_ids.insert(id.to_owned());
+        }
+    }
+
     fn switch_draft(&mut self, target: &str) {
         let current = self.active_session_id().unwrap_or_default().to_owned();
         if current == target {
             return;
         }
-        let next = self.saved_drafts.remove(target).unwrap_or_default();
+        self.save_draft();
+        let next = self
+            .saved_drafts
+            .remove(target)
+            .unwrap_or_else(|| ComposerDraft {
+                edit: self.load_text(target),
+                ..Default::default()
+            });
         let previous = std::mem::replace(&mut self.draft, next);
-        if previous.has_content() || !previous.image_reads.is_empty() {
+        if !previous.edit.text.is_empty()
+            || previous.has_attachments()
+            || !previous.image_reads.is_empty()
+        {
             self.saved_drafts.insert(current, previous);
         }
     }
 
     fn leave(&mut self) {
+        self.find = Default::default();
         self.view.media.viewing = None;
         self.opening_talk = None;
         self.pending.retain(|_, operation| {
             !matches!(
                 operation,
-                Request::TranscriptPreview(_) | Request::Models { .. } | Request::Interrupt { .. }
+                Request::TranscriptPreview(_)
+                    | Request::ContextBreakdown(_)
+                    | Request::Models { .. }
+                    | Request::Interrupt { .. }
             )
         });
         if let Conversation::Chat(chat) =
@@ -813,6 +1106,44 @@ impl Desktop {
         }
     }
 
+    pub fn draft_files(&self) -> &[PathBuf] {
+        &self.draft.files
+    }
+
+    pub fn remove_file(&mut self, index: usize) {
+        if index < self.draft.files.len() {
+            self.draft.files.remove(index);
+        }
+    }
+
+    pub fn choose_files(&mut self, tx: &mut Tx) {
+        let target = self.active_session_id().map(str::to_owned);
+        tx.open_files(
+            rune::FileDialogOptions {
+                title: "Attach files".into(),
+                ..Default::default()
+            },
+            move |app: &mut Desktop, result, tx| match result {
+                Ok(Some(paths)) if app.active_session_id() == target.as_deref() => {
+                    app.attach_files(&paths, tx)
+                }
+                Ok(Some(_)) => app.error = Some("Chat changed. Choose files again.".into()),
+                Err(error) => app.error = Some(error.to_string()),
+                Ok(None) => {}
+            },
+        );
+    }
+
+    pub fn attach_files(&mut self, paths: &[PathBuf], tx: &mut Tx) {
+        self.error = None;
+        for path in paths {
+            if let Err(error) = self.draft.attach(path) {
+                self.error = Some(error);
+            }
+        }
+        tx.focus("composer-input", false);
+    }
+
     pub fn paste_image(&mut self, content: &ClipboardContent, tx: &mut Tx) -> bool {
         if is_rich_text_paste(content) {
             return false;
@@ -837,7 +1168,7 @@ impl Desktop {
             };
             draft.image_reads.retain(|id| *id != read);
             desktop.error = bytes
-                .ok_or("Could not read the clipboard image.")
+                .ok_or("Could not read the image.")
                 .and_then(|bytes| Self::add_image(draft, bytes.into(), extension))
                 .err()
                 .map(str::to_owned);
@@ -851,14 +1182,13 @@ impl Desktop {
         extension: &'static str,
     ) -> Result<(), &'static str> {
         if bytes.len() > 25 * 1024 * 1024 {
-            return Err("Pasted images must be 25 MB or smaller.");
+            return Err("Images must be 25 MB or smaller.");
         }
         if draft.images.len() >= 10 {
             return Err("Hermes supports up to 10 images per message.");
         }
-        let mime =
-            transcript::image_mime(extension).ok_or("Could not read the clipboard image.")?;
-        image::load_from_memory(&bytes).map_err(|_| "Could not read the clipboard image.")?;
+        let mime = transcript::image_mime(extension).ok_or("Could not read the image.")?;
+        image::load_from_memory(&bytes).map_err(|_| "Could not read the image.")?;
         draft.images.push(PastedImage {
             extension,
             attachment: Attachment {
@@ -878,8 +1208,11 @@ impl Desktop {
             draft.edit = std::mem::take(&mut self.draft.edit);
         }
         draft.images.append(&mut self.draft.images);
+        draft.files.append(&mut self.draft.files);
         draft.image_reads.append(&mut self.draft.image_reads);
         self.draft = draft;
+        self.save_due = Some(self.clock);
+        self.save_draft();
     }
 
     pub fn can_send(&self) -> bool {
@@ -890,7 +1223,7 @@ impl Desktop {
             && match &self.conversation {
                 Conversation::Chat(chat) => match chat.turn {
                     Turn::Idle => true,
-                    Turn::Running => chat.generation.is_some() && self.draft.images.is_empty(),
+                    Turn::Running => chat.generation.is_some() && !self.draft.has_attachments(),
                     Turn::Starting | Turn::Stopping => false,
                 },
                 _ => true,
@@ -937,6 +1270,8 @@ impl Desktop {
             return;
         }
         let draft = std::mem::take(&mut self.draft);
+        self.save_due = Some(self.clock);
+        self.save_draft();
         self.error = None;
         self.model_picker = false;
         self.effort_picker = false;
@@ -959,12 +1294,14 @@ impl Desktop {
                 }
                 self.rpc(Request::Create { draft }, "session.create", params);
             }
-            Conversation::Chat(chat) => self.submit(chat.runtime_id.clone(), draft, Vec::new()),
+            Conversation::Chat(chat) => {
+                self.submit(chat.runtime_id.clone(), draft, Uploaded::default())
+            }
             Conversation::Opening(_) => unreachable!(),
         }
     }
 
-    fn submit(&mut self, session: String, draft: ComposerDraft, uploaded: Vec<Value>) {
+    fn submit(&mut self, session: String, draft: ComposerDraft, uploaded: Uploaded) {
         if !matches!(self.link, Link::Connected) {
             self.restore_draft(draft);
             return;
@@ -972,7 +1309,7 @@ impl Desktop {
         if let Conversation::Chat(chat) = &self.conversation
             && !matches!(chat.turn, Turn::Idle)
         {
-            if !draft.images.is_empty() || !matches!(chat.turn, Turn::Running) {
+            if draft.has_attachments() || !matches!(chat.turn, Turn::Running) {
                 self.restore_draft(draft);
                 return;
             }
@@ -995,10 +1332,10 @@ impl Desktop {
             );
             return;
         }
-        if let Some(image) = draft.images.get(uploaded.len()) {
+        if let Some(image) = draft.images.get(uploaded.images.len()) {
             let params = json!({"session_id": session, "content_base64": STANDARD.encode(&image.attachment.bytes), "ext": image.extension});
             self.rpc(
-                Request::UploadImage {
+                Request::UploadAttachment {
                     session,
                     draft,
                     uploaded,
@@ -1008,10 +1345,31 @@ impl Desktop {
             );
             return;
         }
-        let mut params = json!({"session_id": session, "text": draft.edit.text.trim(),
+        if let Some(path) = draft.files.get(uploaded.references.len()) {
+            let params = json!({"session_id": session, "path": path});
+            self.rpc(
+                Request::UploadAttachment {
+                    session,
+                    draft,
+                    uploaded,
+                },
+                "file.attach",
+                params,
+            );
+            return;
+        }
+        // Hermes takes structured image attachments and inline references for other files.
+        let mut prompt = draft.edit.text.trim().to_owned();
+        for reference in uploaded.references {
+            if !prompt.is_empty() {
+                prompt.push('\n');
+            }
+            prompt.push_str(&reference);
+        }
+        let mut params = json!({"session_id": session, "text": prompt,
             "submission_id": Uuid::new_v4().to_string()});
-        if !uploaded.is_empty() {
-            params["attachments"] = json!(uploaded);
+        if !uploaded.images.is_empty() {
+            params["attachments"] = json!(uploaded.images);
         }
         if let Conversation::Chat(chat) = &mut self.conversation {
             chat.turn = Turn::Starting;
@@ -1551,7 +1909,7 @@ impl Desktop {
                     self.local_history = false;
                     self.history_aliases.clear();
                 }
-                self.profile_home = profile;
+                self.set_profile(profile);
                 self.sidebar_db = sidebar_state::open(self.profile_home.as_deref());
                 self.connected();
             }
@@ -1600,6 +1958,15 @@ impl Desktop {
                     item.revision = result["revision"].as_u64().unwrap_or(item.revision);
                 }
                 self.sort_history();
+                self.update_unread();
+            }
+            Request::ContextBreakdown(session) => {
+                if let Conversation::Chat(chat) = &mut self.conversation
+                    && chat.runtime_id == session
+                    && let Some(usage) = ContextUsage::parse(result)
+                {
+                    chat.usage = Some(usage);
+                }
             }
             Request::TranscriptPreview(id) => {
                 if matches!(&self.conversation, Conversation::Opening(requested) if requested == &id)
@@ -1647,7 +2014,7 @@ impl Desktop {
                                 .trim()
                                 .lines()
                                 .next()
-                                .unwrap_or("Image attachment")
+                                .unwrap_or("Attachment")
                                 .chars()
                                 .take(70)
                                 .collect(),
@@ -1655,7 +2022,7 @@ impl Desktop {
                     );
                     self.sort_history();
                 }
-                self.submit(session.into(), draft, Vec::new());
+                self.submit(session.into(), draft, Uploaded::default());
                 self.refresh_history();
             }
             Request::Snapshot {
@@ -1743,18 +2110,29 @@ impl Desktop {
                 }
                 self.refresh_history();
             }
-            Request::UploadImage {
+            Request::UploadAttachment {
                 session,
                 draft,
                 mut uploaded,
             } => {
                 let (path, mime) = (text(result, "path"), text(result, "mime"));
-                if result["attached"] != true || path.is_empty() || !mime.starts_with("image/") {
+                let reference = text(result, "ref_text");
+                if result["attached"] == true
+                    && uploaded.images.len() == draft.images.len()
+                    && !reference.is_empty()
+                {
+                    uploaded.references.push(reference.to_owned());
+                } else if result["attached"] == true
+                    && uploaded.images.len() < draft.images.len()
+                    && !path.is_empty()
+                    && mime.starts_with("image/")
+                {
+                    uploaded.images.push(json!({"path": path, "mime": mime}));
+                } else {
                     self.restore_draft(draft);
-                    self.error = Some("Hermes could not attach the image.".into());
+                    self.error = Some("Hermes could not attach the file.".into());
                     return;
                 }
-                uploaded.push(json!({"path": path, "mime": mime}));
                 self.submit(session, draft, uploaded);
             }
             Request::Interrupt { session } if self.runtime_id() == Some(&session) => {
@@ -1996,6 +2374,7 @@ impl Desktop {
                 || active.as_deref() == Some(&item.id)
         });
         self.sort_history();
+        self.update_unread();
         if let Conversation::Chat(chat) = &mut self.conversation
             && let Some(row) = self.history.iter().find(|row| row.id == chat.stored_id)
             && row.source.is_known()
@@ -2059,6 +2438,12 @@ impl Desktop {
         let running = result["running"] == true;
         let epoch = text(result, "replay_epoch");
         let through = result["last_sequence"].as_u64().unwrap_or_default();
+        let reported = ContextUsage::parse(&result["usage"])
+            .or_else(|| ContextUsage::parse(&result["info"]["usage"]));
+        let usage = reported.or_else(|| match &self.conversation {
+            Conversation::Chat(chat) if chat.stored_id == stored && !opening => chat.usage,
+            _ => None,
+        });
         let prior = match &mut self.conversation {
             Conversation::Chat(chat)
                 if chat.runtime_id == runtime_id
@@ -2081,6 +2466,7 @@ impl Desktop {
             .filter(|_| preserve_stream)
             .map_or(0, |previous| previous.sequence);
         let mut chat = Chat {
+            usage,
             stored_id: stored.into(),
             runtime_id: runtime_id.into(),
             source: source.clone(),
@@ -2139,6 +2525,18 @@ impl Desktop {
         }
         self.opening_talk = None;
         self.conversation = Conversation::Chat(Box::new(chat));
+        self.refresh_find();
+        // Cold resumes can omit usage even when the gateway has a measured reading.
+        // Supersede old requests so a late reply cannot replace a newer snapshot.
+        self.pending
+            .retain(|_, op| !matches!(op, Request::ContextBreakdown(_)));
+        if !requested.is_empty() && reported.is_none() {
+            self.rpc(
+                Request::ContextBreakdown(runtime_id.into()),
+                "session.context_breakdown",
+                json!({"session_id": runtime_id}),
+            );
+        }
         self.prune_user_messages();
         if let Some(item) = self.history.iter_mut().find(|item| item.id == stored) {
             item.running = running;
@@ -2214,7 +2612,7 @@ impl Desktop {
                 self.connected();
                 return;
             }
-            Request::TranscriptPreview(_) => return,
+            Request::TranscriptPreview(_) | Request::ContextBreakdown(_) => return,
             Request::History { .. } => self.history_loading = false,
             Request::Sidebar {
                 id,
@@ -2239,7 +2637,7 @@ impl Desktop {
                     chat.turn = Turn::Idle;
                 }
             }
-            Request::Create { draft } | Request::UploadImage { draft, .. } => {
+            Request::Create { draft } | Request::UploadAttachment { draft, .. } => {
                 self.restore_draft(draft)
             }
             Request::Snapshot { requested, .. } if self.active_session_id() != Some(&requested) => {
@@ -2332,6 +2730,11 @@ impl Desktop {
         if generation.is_some() && generation < chat.generation {
             return;
         }
+        if let Some(usage) = ContextUsage::parse(&data["usage"]) {
+            self.pending
+                .retain(|_, op| !matches!(op, Request::ContextBreakdown(_)));
+            chat.usage = Some(usage);
+        }
         let mut reorder = false;
         if let Some(entry) = self.history.iter_mut().find(|row| row.id == chat.stored_id) {
             match kind {
@@ -2346,7 +2749,7 @@ impl Desktop {
             }
         }
         let mut resync = false;
-        let mut mark_viewed_read = None;
+        let mut completed = None;
         match kind {
             "message.start" => {
                 if generation != chat.generation
@@ -2387,6 +2790,9 @@ impl Desktop {
                 apply_pending(chat, &data["pending"], self.wall_time);
             }
             "message.complete" => {
+                if matches!(chat.turn, Turn::Running | Turn::Starting) {
+                    completed = Some(chat.stored_id.clone());
+                }
                 transcript::complete(&mut chat.talk, data, self.wall_time);
                 chat.turn = Turn::Idle;
                 chat.input = false;
@@ -2394,7 +2800,7 @@ impl Desktop {
                 if let Some(error) = data["error"].as_str().filter(|error| !error.is_empty()) {
                     self.error = Some(error.into());
                 }
-                mark_viewed_read = Some(chat.stored_id.clone());
+
                 resync = true;
             }
             "transcript.changed" | "session.updated" => {
@@ -2430,16 +2836,28 @@ impl Desktop {
             }
             _ => apply_stream(chat, params, self.wall_time),
         }
-        tx.follow_edge();
+        if self.find.open && !self.find.input.text.trim().is_empty() {
+            if kind == "message.complete" {
+                self.refresh_find();
+            }
+        } else {
+            tx.follow_edge();
+        }
         if reorder {
             self.sort_history();
         }
-        if let Some(id) = mark_viewed_read
-            && self
+        if let Some(id) = completed {
+            #[cfg(windows)]
+            self.notify_completion(&id, data);
+            if !self.focused {
+                self.mark_background_reply(&id);
+                self.unseen_reply = Some(id);
+            } else if self
                 .sidebar_flags(&id)
                 .is_some_and(|flags| flags.unread_at(0.0) && flags.watermark != Some(0.0))
-        {
-            self.write_sidebar_flag(&id, SidebarFlag::Unread, false, true);
+            {
+                self.write_sidebar_flag(&id, SidebarFlag::Unread, false, true);
+            }
         }
         if resync {
             self.snapshot(false);
@@ -2466,6 +2884,9 @@ impl Desktop {
             }
             chat.sequence = seq;
         }
+        if let Some(usage) = ContextUsage::parse(&params["payload"]["usage"]) {
+            chat.usage = Some(usage);
+        }
         match text(params, "type") {
             "message.start" => {
                 transcript::finish(&mut chat.talk, self.wall_time);
@@ -2488,6 +2909,10 @@ impl Desktop {
                 if let Some(entry) = self.history.iter_mut().find(|row| row.id == stored) {
                     entry.running = false;
                     entry.stored = true;
+                }
+                #[cfg(windows)]
+                if matches!(chat.turn, Turn::Running | Turn::Starting) {
+                    self.notify_completion(stored, &params["payload"]);
                 }
                 self.mark_background_reply(stored);
                 self.detach(&chat);
@@ -2605,7 +3030,57 @@ impl TimelineHost for Desktop {
     fn is_session_live(&self, id: &str) -> bool {
         matches!(&self.conversation, Conversation::Chat(chat) if chat.talk.session == id && !matches!(chat.turn, Turn::Idle))
     }
+    fn find_row_version(&self, key: &str) -> u64 {
+        self.find.version(key)
+    }
+    fn find_row_hits(&self, key: &str) -> Option<(&[Vec<std::ops::Range<usize>>], Option<usize>)> {
+        self.find.hits(key)
+    }
+    fn find_text_highlights(
+        &self,
+        palette: &session_view::palette::Pal,
+        key: &str,
+    ) -> Vec<rune::TextHighlight> {
+        let Some((hits, active)) = self.find.hits(key) else {
+            return Vec::new();
+        };
+        hits.iter()
+            .enumerate()
+            .filter_map(|(i, hit)| {
+                Some(session_view::style::text_mark(
+                    palette,
+                    hit.first()?.clone(),
+                    i,
+                    active == Some(i),
+                ))
+            })
+            .collect()
+    }
+    fn find_markdown_highlights(
+        &self,
+        palette: &session_view::palette::Pal,
+        key: &str,
+    ) -> Vec<(&[std::ops::Range<usize>], rune_kit::Highlight)> {
+        let Some((hits, active)) = self.find.hits(key) else {
+            return Vec::new();
+        };
+        hits.iter()
+            .enumerate()
+            .map(|(i, hit)| {
+                (
+                    hit.as_slice(),
+                    session_view::style::markdown_mark(palette, i, active == Some(i)),
+                )
+            })
+            .collect()
+    }
     session_view::delegate_view_state!(view);
+}
+
+impl Drop for Desktop {
+    fn drop(&mut self) {
+        self.save_draft();
+    }
 }
 
 pub fn setup(desktop: &mut Desktop, waker: Waker) {
@@ -2616,7 +3091,7 @@ pub fn setup(desktop: &mut Desktop, waker: Waker) {
         desktop.link = Link::Preview;
     } else {
         desktop.connect();
-        desktop.profile_home = sidebar_state::startup_profile();
+        desktop.set_profile(sidebar_state::startup_profile());
         desktop.sidebar_db = sidebar_state::open(desktop.profile_home.as_deref());
         desktop.history(false);
     }
@@ -2636,6 +3111,13 @@ pub fn poll(desktop: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
         changed |= desktop.browser.poll(waker, tx);
         for answer in std::mem::take(&mut desktop.browser.answers) {
             desktop.wire(answer);
+        }
+    }
+    if let Some(due) = desktop.save_due {
+        if now >= due {
+            desktop.save_draft();
+        } else {
+            tx.wake_after(Duration::from_secs_f64(due - now));
         }
     }
     if let Some(due) = desktop.search_due {
@@ -2663,6 +3145,10 @@ pub fn poll(desktop: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
             Event::Closed(error) => desktop.disconnect(error),
         }
     }
+    #[cfg(windows)]
+    {
+        changed |= desktop.follow_notification();
+    }
     if matches!(desktop.link, Link::Connected) {
         if now >= desktop.live_history_due {
             desktop.live_history();
@@ -2678,7 +3164,11 @@ pub fn poll(desktop: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
 }
 
 pub fn on_key(desktop: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
-    if event.is_command('n') {
+    if event.is_command('f') && matches!(desktop.conversation, Conversation::Chat(_)) {
+        desktop.open_find(tx);
+    } else if event.key == Key::Escape && desktop.find.open {
+        desktop.close_find(tx);
+    } else if event.is_command('n') {
         desktop.new_chat(tx);
     } else if event.is_command('k') {
         desktop.sidebar = true;
@@ -2694,4 +3184,145 @@ pub fn on_key(desktop: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
         return event.key == Key::Escape && desktop.stop();
     }
     true
+}
+
+#[cfg(test)]
+mod composer_tests {
+    use super::*;
+
+    #[test]
+    fn new_chat_and_existing_chat_keep_separate_drafts() {
+        let profile = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir(&profile).unwrap();
+        {
+            let mut app = Desktop::new();
+            app.set_profile(Some(profile.clone()));
+            app.draft.edit = TextEdit::new("Unsent\nmessage");
+            app.save_due = Some(1.0);
+            app.draft.attach(Path::new("README.md")).unwrap();
+            app.switch_draft("chat");
+            app.conversation = Conversation::Opening("chat".into());
+            assert!(!app.draft.has_content());
+            assert!(app.has_draft(""));
+            assert!(!app.has_draft("chat"));
+            app.draft.edit = TextEdit::new("Other draft");
+            app.save_due = Some(2.0);
+            app.switch_draft("");
+            app.conversation = Conversation::Draft;
+            assert_eq!(app.draft_text().text, "Unsent\nmessage");
+            assert_eq!(app.draft_files(), &[PathBuf::from("README.md")]);
+        }
+        {
+            let mut app = Desktop::new();
+            app.set_profile(Some(profile.clone()));
+            assert_eq!(app.draft_text().text, "Unsent\nmessage");
+            assert!(app.draft_files().is_empty());
+            assert_eq!(app.load_text("chat").text, "Other draft");
+            assert!(app.has_draft("chat"));
+            app.draft = ComposerDraft::default();
+            app.save_due = Some(3.0);
+            app.save_draft();
+            assert!(app.load_text("").text.is_empty());
+            assert!(!app.has_draft(""));
+        }
+        std::fs::remove_file(profile.join("rune-drafts.db")).unwrap();
+        std::fs::remove_dir(profile).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn notification_waits_for_send_and_resumes_the_target_once() {
+        let (connection, commands) = Connection::for_test();
+        let mut app = Desktop::new();
+        app.connection = Some(connection);
+        app.link = Link::Connected;
+        app.notification_target = Some("finished".into());
+        app.pending.insert(
+            1,
+            Request::Create {
+                draft: ComposerDraft::default(),
+            },
+        );
+        assert!(!app.follow_notification());
+        app.pending.clear();
+        app.draft.edit = TextEdit::new("Keep this draft");
+        assert!(app.follow_notification());
+        assert!(!app.follow_notification());
+        assert!(app.has_draft(""));
+        assert_eq!(app.active_session_id(), Some("finished"));
+        let requests: Vec<_> = commands.try_iter().collect();
+        let resume = requests
+            .iter()
+            .find(|r| r["method"] == "session.resume")
+            .unwrap();
+        assert_eq!(resume["params"]["session_id"], "finished");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn saved_thread_fetches_context_by_runtime_id_when_resume_omits_usage() {
+        let (connection, commands) = Connection::for_test();
+        let mut app = Desktop::new();
+        app.connection = Some(connection);
+        app.link = Link::Connected;
+        let mut tx = Tx::default();
+        let snapshot = json!({"session_id": "runtime", "stored_session_id": "stored", "info": {}});
+        app.open_snapshot(&snapshot, "stored", true, &mut tx);
+        let request = commands.try_recv().unwrap();
+        assert_eq!(request["method"], "session.context_breakdown");
+        assert_eq!(request["params"]["session_id"], "runtime");
+        app.handle(
+            json!({"id": request["id"], "result": {
+                "context_used": 45190, "context_max": 272000, "estimated_total": 49928
+            }}),
+            &mut tx,
+        );
+        let Conversation::Chat(chat) = &app.conversation else {
+            panic!()
+        };
+        assert_eq!(chat.usage.unwrap().percent(), 17);
+        app.open_snapshot(&snapshot, "stored", false, &mut tx);
+        let stale = commands.try_recv().unwrap();
+        app.open_snapshot(
+            &json!({"session_id":"other", "info":{"usage":{
+                "context_used": 10, "context_max":100
+            }}}),
+            "other",
+            true,
+            &mut tx,
+        );
+        assert!(commands.try_recv().is_err());
+        app.handle(
+            json!({"id": stale["id"], "result":{"context_used": 99,"context_max":100}}),
+            &mut tx,
+        );
+        let Conversation::Chat(chat) = &app.conversation else {
+            panic!()
+        };
+        assert_eq!(chat.usage.unwrap().percent(), 10);
+    }
+
+    #[test]
+    fn context_tracks_occupancy_and_ignores_lifetime_totals() {
+        assert!(ContextUsage::parse(&json!({"total":999, "context_max":1000})).is_none());
+        assert!(ContextUsage::parse(&json!({"context_used":100, "context_max":0})).is_none());
+        let usage = ContextUsage::parse(
+            &json!({"context_used": 351, "context_max":1000, "context_estimated":true}),
+        )
+        .unwrap();
+        assert_eq!(usage.percent(), 35);
+        assert!(usage.estimated);
+    }
+
+    #[test]
+    fn mixed_attachments_keep_images_and_documents_separate() {
+        let mut draft = ComposerDraft::default();
+        assert!(draft.attach(Path::new("assets")).is_err());
+        draft.attach(Path::new("README.md")).unwrap();
+        draft.attach(Path::new("README.md")).unwrap();
+        assert!(draft.has_content());
+        draft.attach(Path::new("assets/hermes-rune.png")).unwrap();
+        assert_eq!(draft.images[0].attachment.name, "hermes-rune.png");
+        assert_eq!(draft.files.len(), 1);
+    }
 }

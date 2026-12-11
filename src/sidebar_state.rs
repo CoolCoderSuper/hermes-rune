@@ -54,18 +54,7 @@ pub fn startup_profile() -> Option<PathBuf> {
     root.canonicalize().ok()
 }
 
-pub fn history_page(connection: &Connection, query: &str, offset: usize) -> Option<Value> {
-    // Keep a compression continuation and its labels together. Forks and resets have
-    // their own rows, even when their parent also has a continuation.
-    let created = created_source_column(connection);
-    let mut query_rows = connection.prepare_cached(&format!(
-        "SELECT s.id, COALESCE(s.title, ''), s.source, s.started_at, s.message_count,
-                s.pinned, s.last_read_at, s.runtime_revision,
-                MAX(COALESCE(s.last_activity_at, s.started_at),
-                    COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = s.id), s.started_at)) AS activity,
-                {created}
-         FROM sessions s
-         WHERE NOT s.hidden AND NOT s.archived
+const VISIBLE_CHATS: &str = "NOT s.hidden AND NOT s.archived
            AND s.source NOT IN ('cron', 'kanban', 'tool', 'oneshot', 'api_server', 'subagent')
            AND (s.pinned OR s.message_count > 0)
            AND (COALESCE(s.end_reason, '') != 'compression' OR NOT EXISTS (
@@ -77,7 +66,41 @@ pub fn history_page(connection: &Connection, query: &str, offset: usize) -> Opti
                      AND json_extract(child.model_config, '$._reset_from') IS NULL
                      AND json_extract(child.model_config, '$._delegate_from') IS NULL
                      ELSE 1 END
-           ))
+           ))";
+
+const UNREAD: &str = "s.last_read_at IS NOT NULL AND
+    (s.last_read_at = 0 OR COALESCE(s.last_activity_at, s.started_at) > s.last_read_at
+     OR EXISTS (SELECT 1 FROM messages WHERE session_id = s.id AND timestamp > s.last_read_at))";
+
+pub fn unread_count(connection: &Connection) -> Option<usize> {
+    connection
+        .prepare_cached(&format!(
+            "SELECT COUNT(*) FROM sessions s
+         WHERE {UNREAD} AND {VISIBLE_CHATS}"
+        ))
+        .ok()?
+        .query_row([], |row| row.get(0))
+        .ok()
+}
+
+pub fn history_page(
+    connection: &Connection,
+    query: &str,
+    offset: usize,
+    unread_only: bool,
+) -> Option<Value> {
+    // Keep a compression continuation and its labels together. Forks and resets have
+    // their own rows, even when their parent also has a continuation.
+    let created = created_source_column(connection);
+    let filter = if unread_only { UNREAD } else { "1" };
+    let mut query_rows = connection.prepare_cached(&format!(
+        "SELECT s.id, COALESCE(s.title, ''), s.source, s.started_at, s.message_count,
+                s.pinned, s.last_read_at, s.runtime_revision,
+                MAX(COALESCE(s.last_activity_at, s.started_at),
+                    COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = s.id), s.started_at)) AS activity,
+                {created}
+         FROM sessions s
+         WHERE {VISIBLE_CHATS} AND {filter}
            AND (?1 = '' OR instr(lower(COALESCE(s.title, '')), lower(?1)) > 0
                 OR instr(lower(s.id), lower(?1)) > 0)
          ORDER BY s.pinned DESC, activity DESC, s.started_at DESC, s.id DESC
@@ -222,4 +245,43 @@ pub fn pinned_ids(connection: &Connection) -> Option<Vec<String>> {
         .ok()?
         .collect::<Result<_, _>>()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unread_count_includes_older_pages_and_respects_visibility() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch("
+            CREATE TABLE sessions(id TEXT, title TEXT, source TEXT DEFAULT 'gui',
+                started_at REAL DEFAULT 1, message_count INTEGER DEFAULT 1,
+                pinned INTEGER DEFAULT 0, last_read_at REAL, runtime_revision INTEGER DEFAULT 0,
+                last_activity_at REAL DEFAULT 2, hidden INTEGER DEFAULT 0,
+                archived INTEGER DEFAULT 0, end_reason TEXT, parent_session_id INTEGER, model_config TEXT);
+            CREATE TABLE messages(session_id INTEGER, timestamp REAL);
+            WITH RECURSIVE n(x) AS (VALUES(1) UNION ALL SELECT x+1 FROM n WHERE x < 50)
+                INSERT INTO sessions(id, last_read_at) SELECT x, 3 FROM n;
+            UPDATE sessions SET last_read_at = 0 WHERE id IN (1,2,3);
+            UPDATE sessions SET hidden = 1 WHERE id = 2;
+            UPDATE sessions SET archived = 1 WHERE id = 3;
+            INSERT INTO messages VALUES(4, 5);
+        ").unwrap();
+        assert_eq!(unread_count(&db), Some(2));
+        let unread = history_page(&db, "", 0, true).unwrap();
+        let rows = unread["sessions"].as_array().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row["unread"] == true));
+        assert!(rows.iter().any(|row| row["id"] == "1"));
+        let page = history_page(&db, "", 0, false).unwrap();
+        assert_eq!(page["sessions"].as_array().unwrap().len(), PAGE_SIZE);
+        assert!(
+            !page["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["id"] == "1")
+        );
+    }
 }

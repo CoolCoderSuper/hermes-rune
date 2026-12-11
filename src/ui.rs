@@ -200,6 +200,7 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
 
     col()
         .key("desktop")
+        .on_window_focus(Desktop::window_focus)
         .w_full()
         .h_full()
         .fill(CANVAS)
@@ -215,7 +216,10 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
     let matches = |title: &str| search.is_empty() || title.to_lowercase().contains(&search);
     let loading = s.history_loading;
     let more = s.history_cursor.is_some();
-    let sessions = s.history.iter().filter(|item| matches(&item.title));
+    let sessions = s
+        .history
+        .iter()
+        .filter(|item| (!s.unread_only || item.unread) && matches(&item.title));
     let mut list = col()
         .key(if s.history.is_empty() {
             "history-empty"
@@ -225,13 +229,35 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
         .w_full()
         .shrink_by(0.0)
         .gap(3.0);
-    if sessions.clone().next().is_none() {
+    let new_draft =
+        !s.unread_only && s.active_session_id().is_some() && s.has_draft("") && matches("New chat");
+    if new_draft {
+        list = list.child(
+            row()
+                .key("resume-draft")
+                .role("button")
+                .label("Resume new chat draft")
+                .h(36.0)
+                .center_y()
+                .gap(7.0)
+                .px(9.0)
+                .radius(6.0)
+                .hover_fill(PANEL)
+                .child(glyph(&ic::COMMENT, 15.0, ACCENT))
+                .child(label("New chat", BODY, INK).grow(1.0))
+                .child(label("Draft", META, ACCENT))
+                .on_press(Desktop::new_chat),
+        );
+    }
+    if !new_draft && sessions.clone().next().is_none() {
         let message = if loading {
             "Loading chats…"
         } else if !search.is_empty() {
             "No matching chats"
         } else if matches!(s.link, Link::Offline(_)) {
             "History unavailable"
+        } else if s.unread_only {
+            "No unread chats"
         } else {
             "No recent chats"
         };
@@ -250,6 +276,7 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
         previous_pinned = item.pinned;
         let id = item.id.as_str();
         let title = item.title.as_str();
+        let draft = s.has_draft(id);
         let active = s.active_session_id() == Some(id);
         let mut title_with_status = title.to_owned();
         if !item.source.is_desktop() {
@@ -260,6 +287,7 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
             (item.pinned, "Pinned"),
             (item.running, "Running"),
             (item.unread, "Unread"),
+            (draft, "Draft"),
         ] {
             if shown {
                 title_with_status.push_str(" · ");
@@ -336,6 +364,7 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
                                 .min_w(0.0)
                                 .truncate(),
                             )
+                            .children(draft.then(|| label("Draft", META, ACCENT).shrink_by(0.0)))
                             .children(source_indicator(&item.source).map(|indicator| {
                                 indicator.key(format!("history-source-{id}")).a11y_hidden()
                             }))
@@ -441,6 +470,21 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
                         .on_press(Desktop::new_chat),
                 ),
         )
+        .children(s.unread_only.then(|| {
+            row()
+                .key("unread-filter")
+                .role("button")
+                .label("Show all chats")
+                .h(32.0)
+                .px(17.0)
+                .center_y()
+                .gap(6.0)
+                .hover_fill(PANEL)
+                .child(label("Unread only", STRONG, AMBER))
+                .child(spacer())
+                .child(glyph(&ic::CLOSE, 14.0, MUTED))
+                .on_press(Desktop::toggle_unread)
+        }))
         .child(
             session_view::scroller::scroller("history-scroll")
                 .stable_gutter()
@@ -577,7 +621,29 @@ fn header(s: &Desktop, cx: &Cx<Desktop>, sidebar_width: f32) -> El {
             el().size(19.0, 19.0)
                 .pixels(ICON.get_or_init(|| embedded_png(APP_ICON))),
         )
-        .child(label("Hermes", STRONG, INK));
+        .child(label("Hermes", STRONG, INK))
+        .children((s.unread_count > 0 || s.unread_only).then(|| {
+            let count = s.unread_count;
+            let action = if s.unread_only {
+                "Show all chats"
+            } else {
+                "Show unread chats"
+            };
+            let description = format!("{action} ({count} unread)");
+            el().key("unread-count")
+                .role("button")
+                .on_press(Desktop::toggle_unread)
+                .hover_fill(INK)
+                .label(&description)
+                .help(description)
+                .min_w(20.0)
+                .h(20.0)
+                .px(5.0)
+                .center()
+                .radius(10.0)
+                .fill(AMBER)
+                .child(label(count.to_string(), META, CANVAS))
+        }));
     let title = row()
         .grow(1.0)
         .min_w(0.0)
@@ -591,7 +657,12 @@ fn header(s: &Desktop, cx: &Cx<Desktop>, sidebar_width: f32) -> El {
                 .and_then(source_indicator)
                 .map(|indicator| indicator.key("chat-source")),
         )
-        .child(spacer());
+        .child(spacer())
+        .children(matches!(s.conversation, Conversation::Chat(_)).then(|| {
+            icon_button("open-find", "Find in conversation", &ic::MAGNIFYING_GLASS)
+                .help(format!("Find in conversation ({})", keyhint("F")))
+                .on_press(Desktop::open_find)
+        }));
     #[cfg(windows)]
     let title = title.child(
         icon_button(
@@ -1148,6 +1219,53 @@ fn browser_external(s: &Desktop) -> El {
     }
 }
 
+fn find_bar(s: &Desktop) -> El {
+    let find = &s.find;
+    let count = if find.input.text.trim().is_empty() {
+        String::new()
+    } else if find.total == 0 {
+        "No matches".to_owned()
+    } else {
+        format!("{} of {}", find.current + 1, find.total)
+    };
+    row()
+        .key("find-bar")
+        .w_full()
+        .center_y()
+        .gap(5.0)
+        .px(13.0)
+        .h(44.0)
+        .fill(PANEL)
+        .child(glyph(&ic::MAGNIFYING_GLASS, 15.0, MUTED))
+        .child(
+            text_input(&find.input, BODY)
+                .key("find-thread")
+                .label("Find in conversation")
+                .placeholder("Find in conversation", MUTED)
+                .color(INK)
+                .grow(1.0)
+                .min_w(0.0)
+                .single_line()
+                .caret(ACCENT, ACCENT.alpha(0.25))
+                .on_edit(|app: &mut Desktop| &mut app.find.input)
+                .on_input_change(Desktop::query_changed)
+                .on_submit(|app: &mut Desktop, tx: &mut Tx| app.step_find(tx.mods().shift, tx)),
+        )
+        .child(label(count, META, MUTED))
+        .child(
+            icon_button("find-prev", "Previous match (Shift+Enter)", &ic::ARROW_LEFT)
+                .on_press(|app: &mut Desktop, tx: &mut Tx| app.step_find(true, tx)),
+        )
+        .child(
+            icon_button("find-next", "Next match (Enter)", &ic::ARROW_RIGHT)
+                .on_press(|app: &mut Desktop, tx: &mut Tx| app.step_find(false, tx)),
+        )
+        .child(
+            icon_button("find-close", "Close search (Esc)", &ic::CLOSE)
+                .on_press(Desktop::close_find),
+        )
+}
+
 fn content(s: &Desktop, palette: &Pal) -> El {
     let talk = match &s.conversation {
         Conversation::Chat(chat) => Some(&chat.talk),
@@ -1184,6 +1302,7 @@ fn content(s: &Desktop, palette: &Pal) -> El {
         .min_h(0.0)
         .h_full()
         .items_center()
+        .children(s.find.open.then(|| find_bar(s)))
         .child(body)
         .child(
             col()
@@ -1273,6 +1392,61 @@ fn welcome() -> El {
         )
 }
 
+fn context_meter(s: &Desktop) -> Option<El> {
+    let Conversation::Chat(chat) = &s.conversation else {
+        return None;
+    };
+    let usage = chat.usage?;
+    let percent = usage.percent();
+    let prefix = if usage.estimated { "Estimated " } else { "" };
+    let description = format!(
+        "{prefix}context usage - {} of {} tokens used - {} remaining",
+        usage.used,
+        usage.limit,
+        usage.limit - usage.used
+    );
+    // Rasterize each percentage once at 3x for high-DPI windows.
+    static RINGS: [OnceLock<Pixels>; 101] = [const { OnceLock::new() }; 101];
+    let ring = RINGS[percent].get_or_init(|| {
+        let mut pixels = Vec::with_capacity(54 * 54 * 4);
+        for y in 0..54 {
+            for x in 0..54 {
+                let (dx, dy) = (x as f32 - 26.5, y as f32 - 26.5);
+                let angle = dx.atan2(-dy).rem_euclid(std::f32::consts::TAU);
+                let alpha = (3.5 - (dx.hypot(dy) - 22.0).abs()).clamp(0.0, 1.0);
+                let color = if angle >= std::f32::consts::TAU * percent as f32 / 100.0 {
+                    [66, 73, 77]
+                } else if percent >= 80 {
+                    [248, 196, 122]
+                } else {
+                    [118, 205, 181]
+                };
+                pixels.extend_from_slice(&color);
+                pixels.push((alpha * 255.0) as u8);
+            }
+        }
+        Pixels::from_rgba(54, 54, pixels)
+    });
+    let mark = if usage.estimated { "~" } else { "" };
+    Some(
+        row()
+            .key("context-usage")
+            .label(&description)
+            .help(description)
+            .center_y()
+            .gap(5.0)
+            .px(3.0)
+            .h(28.0)
+            .shrink_by(0.0)
+            .child(el().size(18.0, 18.0).pixels(ring))
+            .child(label(
+                format!("{mark}{percent}%"),
+                META,
+                if percent >= 80 { AMBER } else { MUTED },
+            )),
+    )
+}
+
 fn composer(s: &Desktop) -> El {
     let running =
         matches!(&s.conversation, Conversation::Chat(chat) if matches!(chat.turn, Turn::Running));
@@ -1320,6 +1494,35 @@ fn composer(s: &Desktop) -> El {
         }
     }
     framed(col().key("composer").w_full().fill(PANEL).gap(8.0))
+        .on_drop_files(Desktop::attach_files)
+        .children((!s.draft_files().is_empty()).then(|| {
+            row()
+                .w_full()
+                .flex_wrap()
+                .gap(6.0)
+                .px(12.0)
+                .pt(10.0)
+                .children(s.draft_files().iter().enumerate().map(|(index, path)| {
+                    let name = path.file_name().unwrap_or_default().to_string_lossy();
+                    row()
+                        .key(format!("attachment-{index}"))
+                        .center_y()
+                        .gap(4.0)
+                        .pl(9.0)
+                        .radius(6.0)
+                        .fill(HOVER)
+                        .help(path.display().to_string())
+                        .child(label(name.as_ref(), BODY, INK).max_w(170.0).truncate())
+                        .child(
+                            icon_button(
+                                &format!("remove-file-{index}"),
+                                &format!("Remove {name}"),
+                                &ic::CLOSE,
+                            )
+                            .on_press(move |app: &mut Desktop| app.remove_file(index)),
+                        )
+                }))
+        }))
         .children((!s.draft_images().is_empty()).then(|| image_previews(s)))
         .child(
             el().key("composer-scroll")
@@ -1338,6 +1541,7 @@ fn composer(s: &Desktop) -> El {
                         .placeholder("Message Hermes…", QUIET)
                         .caret(ACCENT, ACCENT.alpha(0.25))
                         .on_edit(Desktop::edit_draft)
+                        .on_input_change(Desktop::draft_changed)
                         .on_input_paste(Desktop::paste_image)
                         .on_submit(|desktop: &mut Desktop, tx: &mut Tx| {
                             if !tx.key_repeat() {
@@ -1357,6 +1561,11 @@ fn composer(s: &Desktop) -> El {
                 .pb(9.0)
                 .gap(5.0)
                 .center_y()
+                .child(
+                    icon_button("attach-files", "Attach files", &ic::PLUS)
+                        .on_press(Desktop::choose_files),
+                )
+                .children(context_meter(s))
                 .child(spacer())
                 .child(model_control(s))
                 .children(matches!(s.link, Link::Connected).then(|| effort_control(s)))
