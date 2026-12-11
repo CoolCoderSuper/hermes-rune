@@ -3,6 +3,7 @@
 mod app;
 #[cfg(windows)]
 mod browser;
+mod chat_source;
 mod gateway;
 mod model_options;
 mod sidebar_state;

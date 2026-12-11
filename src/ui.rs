@@ -15,6 +15,7 @@ use session_view::{
 use crate::app::{
     Conversation, Desktop, HistoryItem, HistoryMenu, Link, Permission, SidebarFlag, Turn,
 };
+use crate::chat_source::ChatSource;
 use crate::model_options::Speed;
 
 const CANVAS: Color = linear(0.006995, 0.008023, 0.009134); // #141618
@@ -28,6 +29,7 @@ const QUIET: Color = linear(0.219526, 0.266356, 0.274677); // #818d8f
 const ACCENT: Color = linear(0.181164, 0.610496, 0.462077); // #76cdb5
 const ACCENT_SURFACE: Color = linear(0.010960, 0.035601, 0.029557); // #1b3530
 const AMBER: Color = linear(0.938686, 0.552011, 0.194618); // #f8c47a
+const DISCORD_INK: Color = linear(0.351533, 0.386429, 1.0); // #a0a7ff
 const ON_ACCENT: Color = linear(0.005182, 0.022174, 0.015996); // #102922
 
 pub const TITLEBAR_HEIGHT: f32 = 40.0;
@@ -46,6 +48,29 @@ static PIN: Icon = Icon {
     name: "pin-chat",
     view: 16.0,
     body: r#"<path d="M6 2.5h5M7 2.5v4l-2.5 3h8L10 6.5v-4M8.5 9.5v4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+// Discord logo path from Simple Icons 11.15.0.
+static DISCORD: Icon = Icon {
+    name: "discord",
+    view: 24.0,
+    body: r#"<path fill="currentColor" d="
+        M20.317 4.3698a19.7913 19.7913 0 00-4.8851-1.5152.0741.0741 0 00-.0785.0371
+        c-.211.3753-.4447.8648-.6083 1.2495-1.8447-.2762-3.68-.2762-5.4868 0
+        -.1636-.3933-.4058-.8742-.6177-1.2495a.077.077 0 00-.0785-.037 19.7363 19.7363 0 00-4.8852 1.515
+        .0699.0699 0 00-.0321.0277C.5334 9.0458-.319 13.5799.0992 18.0578a.0824.0824 0 00.0312.0561
+        c2.0528 1.5076 4.0413 2.4228 5.9929 3.0294a.0777.0777 0 00.0842-.0276
+        c.4616-.6304.8731-1.2952 1.226-1.9942a.076.076 0 00-.0416-.1057
+        c-.6528-.2476-1.2743-.5495-1.8722-.8923a.077.077 0 01-.0076-.1277
+        c.1258-.0943.2517-.1923.3718-.2914a.0743.0743 0 01.0776-.0105
+        c3.9278 1.7933 8.18 1.7933 12.0614 0a.0739.0739 0 01.0785.0095c.1202.099.246.1981.3728.2924
+        a.077.077 0 01-.0066.1276 12.2986 12.2986 0 01-1.873.8914.0766.0766 0 00-.0407.1067
+        c.3604.698.7719 1.3628 1.225 1.9932a.076.076 0 00.0842.0286
+        c1.961-.6067 3.9495-1.5219 6.0023-3.0294a.077.077 0 00.0313-.0552
+        c.5004-5.177-.8382-9.6739-3.5485-13.6604a.061.061 0 00-.0312-.0286z
+        M8.02 15.3312c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9555-2.4189 2.157-2.4189
+        1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.9555 2.4189-2.1569 2.4189z
+        m7.9748 0c-1.1825 0-2.1569-1.0857-2.1569-2.419 0-1.3332.9554-2.4189 2.1569-2.4189
+        1.2108 0 2.1757 1.0952 2.1568 2.419 0 1.3332-.946 2.4189-2.1568 2.4189Z"/>"#,
 };
 #[cfg(windows)]
 static VAULT_KEY: Icon = Icon {
@@ -227,6 +252,10 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
         let title = item.title.as_str();
         let active = s.active_session_id() == Some(id);
         let mut title_with_status = title.to_owned();
+        if !item.source.is_desktop() {
+            title_with_status.push_str(" · ");
+            title_with_status.push_str(&item.source.label());
+        }
         for (shown, status) in [
             (item.pinned, "Pinned"),
             (item.running, "Running"),
@@ -307,6 +336,9 @@ fn sidebar(s: &Desktop, width: f32, palette: &Pal) -> El {
                                 .min_w(0.0)
                                 .truncate(),
                             )
+                            .children(source_indicator(&item.source).map(|indicator| {
+                                indicator.key(format!("history-source-{id}")).a11y_hidden()
+                            }))
                             .children(item.unread.then(|| {
                                 el().size(6.0, 6.0).shrink_by(0.0).radius(3.0).fill(AMBER)
                             })),
@@ -554,6 +586,11 @@ fn header(s: &Desktop, cx: &Cx<Desktop>, sidebar_width: f32) -> El {
         .gap(7.0)
         .center_y()
         .child(label(s.title(), STRONG, INK).shrink().min_w(0.0).truncate())
+        .children(
+            s.chat_source()
+                .and_then(source_indicator)
+                .map(|indicator| indicator.key("chat-source")),
+        )
         .child(spacer());
     #[cfg(windows)]
     let title = title.child(
@@ -585,6 +622,36 @@ fn header(s: &Desktop, cx: &Cx<Desktop>, sidebar_width: f32) -> El {
         })
         .child(divider())
         .child(title)
+}
+
+fn source_indicator(source: &ChatSource) -> Option<El> {
+    if source.is_desktop() {
+        return None;
+    }
+    if source.is_discord() {
+        return Some(
+            glyph(&DISCORD, 16.0, DISCORD_INK)
+                .shrink_by(0.0)
+                .role("image")
+                .label("Discord")
+                .help("Discord"),
+        );
+    }
+    let guarded = source.confirm_send();
+    Some(
+        label(
+            source.label(),
+            TextStyle::new(10.5, 600.0).lh(15.0),
+            if guarded { AMBER } else { MUTED },
+        )
+        .px(5.0)
+        .py(1.0)
+        .max_w(82.0)
+        .shrink_by(0.0)
+        .truncate()
+        .radius(4.0)
+        .fill(if guarded { AMBER.alpha(0.10) } else { PANEL }),
+    )
 }
 
 #[cfg(windows)]
@@ -1144,6 +1211,37 @@ fn content(s: &Desktop, palette: &Pal) -> El {
                                 ),
                         )
                 }))
+                .children(s.send_confirmation.as_ref().map(|confirmation| {
+                    let source = &confirmation.source;
+                    let (message, send_label) = if source.is_known() {
+                        let platform = source.label();
+                        (
+                            format!("Send this message to the {platform} chat?"),
+                            format!("Send to {platform}"),
+                        )
+                    } else {
+                        (
+                            "Hermes hasn’t identified this chat’s source. Send anyway?".into(),
+                            "Send anyway".into(),
+                        )
+                    };
+                    framed(
+                        col()
+                            .key("send-confirmation")
+                            .padding(12.0)
+                            .gap(7.0)
+                            .fill(PANEL),
+                    )
+                    .child(label(message, BODY, AMBER).wrap())
+                    .child(
+                        row()
+                            .gap(7.0)
+                            .child(
+                                button("confirm-send", &send_label).on_press(Desktop::confirm_send),
+                            )
+                            .child(button("cancel-send", "Cancel").on_press(Desktop::cancel_send)),
+                    )
+                }))
                 .children(match &s.link {
                     Link::Offline(error) => Some(notice(error, true)),
                     _ => s.error.as_deref().map(|error| notice(error, false)),
@@ -1179,6 +1277,7 @@ fn composer(s: &Desktop) -> El {
     let running =
         matches!(&s.conversation, Conversation::Chat(chat) if matches!(chat.turn, Turn::Running));
     let can_send = s.can_send();
+    let review = s.chat_source().filter(|source| source.confirm_send());
     let mut submit = el()
         .key("submit")
         .role("button")
@@ -1196,13 +1295,19 @@ fn composer(s: &Desktop) -> El {
             })
             .child(el().size(11.0, 11.0).radius(2.0).fill(CANVAS));
     } else {
-        let action = if running {
-            "Steer Hermes"
+        let action = if let Some(source) = review {
+            if source.is_known() {
+                format!("Review send to {}", source.label())
+            } else {
+                "Review send".into()
+            }
+        } else if running {
+            "Steer Hermes".into()
         } else {
-            "Send message"
+            "Send message".into()
         };
         submit = submit
-            .label(action)
+            .label(&action)
             .help(action)
             .fill(if can_send { ACCENT } else { ACCENT_SURFACE })
             .child(glyph(
@@ -1210,7 +1315,7 @@ fn composer(s: &Desktop) -> El {
                 19.0,
                 if can_send { ON_ACCENT } else { MUTED },
             ));
-        if can_send {
+        if can_send && s.send_confirmation.is_none() {
             submit = submit.hover_fill(INK).on_press(Desktop::send);
         }
     }

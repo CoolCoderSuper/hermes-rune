@@ -4,6 +4,8 @@ use std::time::Duration;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
 
+use crate::chat_source::ChatSource;
+
 pub const PAGE_SIZE: usize = 40;
 
 pub fn startup_profile() -> Option<PathBuf> {
@@ -55,11 +57,13 @@ pub fn startup_profile() -> Option<PathBuf> {
 pub fn history_page(connection: &Connection, query: &str, offset: usize) -> Option<Value> {
     // Keep a compression continuation and its labels together. Forks and resets have
     // their own rows, even when their parent also has a continuation.
-    let mut query_rows = connection.prepare_cached(
+    let created = created_source_column(connection);
+    let mut query_rows = connection.prepare_cached(&format!(
         "SELECT s.id, COALESCE(s.title, ''), s.source, s.started_at, s.message_count,
                 s.pinned, s.last_read_at, s.runtime_revision,
                 MAX(COALESCE(s.last_activity_at, s.started_at),
-                    COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = s.id), s.started_at)) AS activity
+                    COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = s.id), s.started_at)) AS activity,
+                {created}
          FROM sessions s
          WHERE NOT s.hidden AND NOT s.archived
            AND s.source NOT IN ('cron', 'kanban', 'tool', 'oneshot', 'api_server', 'subagent')
@@ -77,15 +81,16 @@ pub fn history_page(connection: &Connection, query: &str, offset: usize) -> Opti
            AND (?1 = '' OR instr(lower(COALESCE(s.title, '')), lower(?1)) > 0
                 OR instr(lower(s.id), lower(?1)) > 0)
          ORDER BY s.pinned DESC, activity DESC, s.started_at DESC, s.id DESC
-         LIMIT ?2 OFFSET ?3",
-    ).ok()?;
+         LIMIT ?2 OFFSET ?3"
+    )).ok()?;
     let mut rows = query_rows
         .query_map(params![query, PAGE_SIZE + 1, offset], |row| {
             let activity: f64 = row.get(8)?;
             let watermark: Option<f64> = row.get(6)?;
             Ok(json!({
                 "id": row.get::<_, String>(0)?, "title": row.get::<_, String>(1)?,
-                "source": row.get::<_, String>(2)?, "started_at": row.get::<_, f64>(3)?,
+                "source": row.get::<_, String>(2)?, "created_source": row.get::<_, Option<String>>(9)?,
+                "started_at": row.get::<_, f64>(3)?,
                 "message_count": row.get::<_, Option<i64>>(4)?, "pinned": row.get::<_, bool>(5)?,
                 "unread": watermark.is_some_and(|read| read == 0.0 || activity > read),
                 "revision": row.get::<_, u64>(7)?, "last_active_at": activity,
@@ -97,6 +102,35 @@ pub fn history_page(connection: &Connection, query: &str, offset: usize) -> Opti
     let next = (rows.len() > PAGE_SIZE).then(|| format!("local:{}", offset + PAGE_SIZE));
     rows.truncate(PAGE_SIZE);
     Some(json!({"sessions": rows, "next_cursor": next}))
+}
+
+fn created_source_column(connection: &Connection) -> &'static str {
+    if connection
+        .prepare_cached("SELECT created_source FROM sessions LIMIT 0")
+        .is_ok()
+    {
+        "created_source"
+    } else {
+        "NULL"
+    }
+}
+
+pub fn chat_source(connection: &Connection, id: &str) -> Option<ChatSource> {
+    let created = created_source_column(connection);
+    connection
+        .prepare_cached(&format!(
+            "SELECT source, {created} FROM sessions WHERE id = ?"
+        ))
+        .ok()?
+        .query_row([id], |row| {
+            let source: Option<String> = row.get(0)?;
+            let created: Option<String> = row.get(1)?;
+            Ok(ChatSource::from_metadata(
+                source.as_deref(),
+                created.as_deref(),
+            ))
+        })
+        .ok()?
 }
 
 pub fn preview(connection: &Connection, session: &str) -> Option<Value> {

@@ -12,6 +12,7 @@ use session_view::composer::attachments::{clipboard_image_format, is_rich_text_p
 use session_view::{TimelineHost, ViewState};
 use uuid::Uuid;
 
+use crate::chat_source::ChatSource;
 use crate::gateway::{Connection, Event, request, text};
 use crate::model_options::{Capabilities, Catalog, Model, ReasoningOptions, Speed, Variant};
 use crate::{sidebar_state, transcript};
@@ -22,6 +23,7 @@ const RECENT_TRANSCRIPTS: usize = 4;
 pub struct HistoryItem {
     pub id: String,
     pub title: String,
+    pub source: ChatSource,
     pub pinned: bool,
     pub unread: bool,
     pub running: bool,
@@ -75,6 +77,7 @@ pub enum Turn {
 pub struct Chat {
     stored_id: String,
     runtime_id: String,
+    source: ChatSource,
     subscription: Option<String>,
     epoch: String,
     sequence: u64,
@@ -116,6 +119,11 @@ pub struct ModelConfirmation {
     pub message: String,
     model: Model,
     token: String,
+}
+
+pub struct SendConfirmation {
+    session: String,
+    pub source: ChatSource,
 }
 
 enum Request {
@@ -212,6 +220,7 @@ pub struct Desktop {
     draft_model: Option<Model>,
     catalog: Option<Catalog>,
     pub model_confirmation: Option<ModelConfirmation>,
+    pub send_confirmation: Option<SendConfirmation>,
     pub effort_picker: bool,
     effort: String,
     pub effort_wire: String,
@@ -267,6 +276,7 @@ impl Desktop {
             draft_model: None,
             catalog: None,
             model_confirmation: None,
+            send_confirmation: None,
             effort_picker: false,
             effort: String::new(),
             effort_wire: String::new(),
@@ -331,6 +341,7 @@ impl Desktop {
         self.history_loading = false;
         self.permissions.clear();
         self.model_confirmation = None;
+        self.send_confirmation = None;
         self.background_chats.clear();
         self.recent_transcripts.clear();
         self.pin_lookup_results.clear();
@@ -636,6 +647,18 @@ impl Desktop {
             .map_or("New chat", |entry| &entry.title)
     }
 
+    pub fn chat_source(&self) -> Option<&ChatSource> {
+        match &self.conversation {
+            Conversation::Chat(chat) => Some(&chat.source),
+            Conversation::Opening(id) => self
+                .history
+                .iter()
+                .find(|item| &item.id == id)
+                .map(|item| &item.source),
+            Conversation::Draft => None,
+        }
+    }
+
     fn switch_draft(&mut self, target: &str) {
         let current = self.active_session_id().unwrap_or_default().to_owned();
         if current == target {
@@ -683,6 +706,7 @@ impl Desktop {
         self.catalog = None;
         self.permissions.clear();
         self.model_confirmation = None;
+        self.send_confirmation = None;
         self.error = None;
     }
 
@@ -874,9 +898,40 @@ impl Desktop {
     }
 
     pub fn send(&mut self, tx: &mut Tx) {
-        if !self.can_send() {
+        if !self.can_send() || self.send_confirmation.is_some() {
             return;
         }
+        if let Conversation::Chat(chat) = &self.conversation
+            && chat.source.confirm_send()
+        {
+            self.send_confirmation = Some(SendConfirmation {
+                session: chat.runtime_id.clone(),
+                source: chat.source.clone(),
+            });
+            return;
+        }
+        self.submit_draft(tx);
+    }
+
+    pub fn confirm_send(&mut self, tx: &mut Tx) {
+        let Some(confirmation) = self.send_confirmation.take() else {
+            return;
+        };
+        if self.can_send()
+            && matches!(&self.conversation, Conversation::Chat(chat)
+                if chat.runtime_id == confirmation.session && chat.source == confirmation.source)
+        {
+            self.submit_draft(tx);
+        }
+    }
+
+    pub fn cancel_send(&mut self, tx: &mut Tx) {
+        if self.send_confirmation.take().is_some() {
+            tx.focus("composer-input", false);
+        }
+    }
+
+    fn submit_draft(&mut self, tx: &mut Tx) {
         if self.draft.images.len() > 10 {
             self.error = Some("Remove images until there are at most 10.".into());
             return;
@@ -1577,6 +1632,7 @@ impl Desktop {
                         0,
                         HistoryItem {
                             id: id.into(),
+                            source: ChatSource::desktop(),
                             activity: self.wall_time as f64 / 1000.0,
                             listed_activity: 0.0,
                             live: true,
@@ -1844,8 +1900,19 @@ impl Desktop {
                 let flags = connection
                     .filter(|_| live || !self.local_history)
                     .and_then(|db| sidebar_state::flags(db, id));
+                let source = ChatSource::from_row(row)
+                    .filter(|source| !source.is_generic_local())
+                    .or_else(|| {
+                        previous
+                            .filter(|entry| entry.source.is_known())
+                            .map(|entry| entry.source.clone())
+                    })
+                    .or_else(|| connection.and_then(|db| sidebar_state::chat_source(db, id)))
+                    .or_else(|| ChatSource::from_row(row))
+                    .unwrap_or_default();
                 Some(HistoryItem {
                     id: id.into(),
+                    source,
                     live: live || previous.is_some_and(|entry| entry.live),
                     stored: !live || previous.is_some_and(|entry| entry.stored),
                     running: if live {
@@ -1929,6 +1996,14 @@ impl Desktop {
                 || active.as_deref() == Some(&item.id)
         });
         self.sort_history();
+        if let Conversation::Chat(chat) = &mut self.conversation
+            && let Some(row) = self.history.iter().find(|row| row.id == chat.stored_id)
+            && row.source.is_known()
+            && row.source != chat.source
+        {
+            chat.source = row.source.clone();
+            self.send_confirmation = None;
+        }
     }
 
     fn sort_history(&mut self) {
@@ -1958,6 +2033,29 @@ impl Desktop {
             self.history_aliases.insert(requested.into(), stored.into());
         }
         let generation = result["execution_generation"].as_u64();
+        let source = if requested.is_empty() {
+            ChatSource::desktop()
+        } else {
+            let reported =
+                ChatSource::from_row(result).or_else(|| ChatSource::from_row(&result["info"]));
+            reported
+                .clone()
+                .filter(|source| !source.is_generic_local())
+                .or_else(|| {
+                    self.sidebar_db
+                        .as_ref()
+                        .and_then(|db| sidebar_state::chat_source(db, stored))
+                        .filter(|source| !source.is_generic_local())
+                })
+                .or_else(|| {
+                    self.history
+                        .iter()
+                        .find(|item| item.id == stored && item.source.is_known())
+                        .map(|item| item.source.clone())
+                })
+                .or(reported)
+                .unwrap_or_default()
+        };
         let running = result["running"] == true;
         let epoch = text(result, "replay_epoch");
         let through = result["last_sequence"].as_u64().unwrap_or_default();
@@ -1985,6 +2083,7 @@ impl Desktop {
         let mut chat = Chat {
             stored_id: stored.into(),
             runtime_id: runtime_id.into(),
+            source: source.clone(),
             subscription: result["subscription_id"].as_str().map(str::to_owned),
             epoch: epoch.into(),
             sequence: if preserve_stream && continuous {
@@ -2043,6 +2142,7 @@ impl Desktop {
         self.prune_user_messages();
         if let Some(item) = self.history.iter_mut().find(|item| item.id == stored) {
             item.running = running;
+            item.source = source;
             item.revision = result["revision"].as_u64().unwrap_or(item.revision);
         }
         self.permissions.clear();
@@ -2583,6 +2683,8 @@ pub fn on_key(desktop: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
     } else if event.is_command('k') {
         desktop.sidebar = true;
         tx.focus("history-search", false);
+    } else if event.key == Key::Escape && desktop.send_confirmation.is_some() {
+        desktop.cancel_send(tx);
     } else if event.key == Key::Escape && desktop.diagrams().is_open() {
         session_view::diagram::close(desktop, tx);
     } else if event.key == Key::Escape && (desktop.model_picker || desktop.effort_picker) {
