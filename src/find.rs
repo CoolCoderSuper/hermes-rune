@@ -24,8 +24,10 @@ struct Row {
     matches: Vec<Vec<Range<usize>>>,
 }
 
+type RowHits<'a> = (&'a [Vec<Range<usize>>], Option<usize>);
+
 impl Find {
-    pub fn hits(&self, key: &str) -> Option<(&[Vec<Range<usize>>], Option<usize>)> {
+    pub fn hits(&self, key: &str) -> Option<RowHits<'_>> {
         let row = self.rows.get(key)?;
         let local = self
             .current

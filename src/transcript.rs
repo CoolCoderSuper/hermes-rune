@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 
 use crate::gateway::text;
 
-const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
+pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn from_snapshot(id: &str, snapshot: &Value, profile: Option<&Path>) -> Transcript {
     let raw = snapshot["messages"]
@@ -88,11 +88,10 @@ pub fn from_snapshot(id: &str, snapshot: &Value, profile: Option<&Path>) -> Tran
                         .as_str()
                         .and_then(|value| serde_json::from_str::<Value>(value).ok())
                         .unwrap_or_else(|| arguments.clone());
-                    tool(
+                    snapshot_tool(
                         &mut talk,
                         text(call, "id"),
                         text(function, "name"),
-                        ToolStatus::Completed,
                         &input,
                         &Value::Null,
                         at,
@@ -101,11 +100,10 @@ pub fn from_snapshot(id: &str, snapshot: &Value, profile: Option<&Path>) -> Tran
             }
             "tool" => {
                 reply_at = reply_at.max(at);
-                tool(
+                snapshot_tool(
                     &mut talk,
                     text(row, "tool_call_id"),
                     text(row, "name"),
-                    ToolStatus::Completed,
                     &row["args"],
                     &json!(content),
                     at,
@@ -141,13 +139,7 @@ fn inline_image(uri: &str) -> Option<Attachment> {
     if image_mime(extension)? != mime || data.len() > MAX_IMAGE_BYTES.div_ceil(3) * 4 {
         return None;
     }
-    let bytes = base64_decode(data)?;
-    (bytes.len() <= MAX_IMAGE_BYTES && !bytes.is_empty()).then(|| Attachment {
-        mime: mime.into(),
-        name: format!("Image.{extension}"),
-        bytes: bytes.into(),
-        media: None,
-    })
+    image_attachment(mime, format!("Image.{extension}"), base64_decode(data)?)
 }
 
 fn profile_image(path: &str, profile: &Path) -> Option<Attachment> {
@@ -170,6 +162,10 @@ fn profile_image(path: &str, profile: &Path) -> Option<Attachment> {
         .take((MAX_IMAGE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)
         .ok()?;
+    image_attachment(mime, name, bytes)
+}
+
+fn image_attachment(mime: &str, name: String, bytes: Vec<u8>) -> Option<Attachment> {
     (bytes.len() <= MAX_IMAGE_BYTES && !bytes.is_empty()).then(|| Attachment {
         mime: mime.into(),
         name,
@@ -251,23 +247,32 @@ pub fn current_input(pending: &[Value], generation: Option<u64>) -> Option<Strin
     (!text.is_empty()).then_some(text)
 }
 
+// Steering messages belong to the current turn, even though both use Message::User.
+fn turn_input<'a>(session: &str, message: &'a Message) -> Option<&'a str> {
+    let Message::User { id, text } = message else {
+        return None;
+    };
+    if id
+        .strip_prefix(session)
+        .is_some_and(|suffix| suffix.starts_with("-steer-"))
+    {
+        return None;
+    }
+    Some(text)
+}
+
 pub fn contains_current_input(talk: &Transcript, pending: &Value, generation: Option<u64>) -> bool {
-    let steer_prefix = format!("{}-steer-", talk.session);
-    pending
+    let Some(input) = pending
         .as_array()
         .and_then(|entries| current_input(entries, generation))
-        .is_some_and(|input| {
-            talk.messages
-                .iter()
-                .rev()
-                .find_map(|message| match message {
-                    Message::User { id, text } if !id.starts_with(&steer_prefix) => {
-                        Some(text == &input)
-                    }
-                    _ => None,
-                })
-                .unwrap_or(false)
-        })
+    else {
+        return false;
+    };
+    talk.messages
+        .iter()
+        .rev()
+        .find_map(|message| turn_input(&talk.session, message))
+        == Some(input.as_str())
 }
 
 pub fn stream_user(talk: &mut Transcript, value: String, now: i64) {
@@ -297,9 +302,8 @@ pub fn complete(talk: &mut Transcript, data: &Value, now: i64) {
         }
     }
     finish(talk, now);
-    let steer_prefix = format!("{}-steer-", talk.session);
     for message in talk.messages.iter_mut().rev() {
-        if matches!(message, Message::User { id, .. } if !id.starts_with(&steer_prefix)) {
+        if turn_input(&talk.session, message).is_some() {
             break;
         }
         if let Message::Assistant(reply) = message {
@@ -415,6 +419,26 @@ pub fn chunk(talk: &mut Transcript, value: &str, thought: bool, now: i64) {
     }
 }
 
+fn running_tool_message(talk: &Transcript, id: &str) -> Option<usize> {
+    for (index, message) in talk.messages.iter().enumerate().rev() {
+        if turn_input(&talk.session, message).is_some() {
+            break;
+        }
+        let Message::Assistant(reply) = message else {
+            continue;
+        };
+        for part in reply.parts.iter() {
+            if let Part::Tool(tool) = part
+                && tool.id.as_ref() == id
+                && matches!(tool.status, ToolStatus::Pending | ToolStatus::Running)
+            {
+                return Some(index);
+            }
+        }
+    }
+    None
+}
+
 pub fn tool_event(talk: &mut Transcript, data: &Value, completed: bool, now: i64) {
     let output = data
         .get("result_text")
@@ -432,16 +456,7 @@ pub fn tool_event(talk: &mut Transcript, data: &Value, completed: bool, now: i64
         return;
     }
     let current_tool = if completed {
-        let steer_prefix = format!("{}-steer-", talk.session);
-        talk.messages.iter().enumerate().rev()
-            .take_while(|(_, message)| !matches!(message, Message::User { id, .. } if !id.starts_with(&steer_prefix)))
-            .find_map(|(index, message)| match message {
-                Message::Assistant(reply) if reply.parts.iter().any(|part| {
-                    matches!(part, Part::Tool(tool) if tool.id.as_ref() == id
-                        && matches!(tool.status, ToolStatus::Pending | ToolStatus::Running))
-                }) => Some(index),
-                _ => None,
-            })
+        running_tool_message(talk, id)
     } else {
         None
     };
@@ -456,11 +471,10 @@ pub fn tool_event(talk: &mut Transcript, data: &Value, completed: bool, now: i64
     update_tool(reply, id, text(data, "name"), status, &data["args"], output);
 }
 
-fn tool(
+fn snapshot_tool(
     talk: &mut Transcript,
     id: &str,
     title: &str,
-    status: ToolStatus,
     input: &Value,
     output: &Value,
     now: i64,
@@ -468,7 +482,14 @@ fn tool(
     if id.is_empty() {
         return;
     }
-    update_tool(assistant(talk, now), id, title, status, input, output);
+    update_tool(
+        assistant(talk, now),
+        id,
+        title,
+        ToolStatus::Completed,
+        input,
+        output,
+    );
 }
 
 fn update_tool(

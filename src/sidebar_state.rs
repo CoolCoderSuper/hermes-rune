@@ -1,7 +1,8 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, params};
 use serde_json::{Value, json};
 
 use crate::chat_source::ChatSource;
@@ -68,6 +69,9 @@ const VISIBLE_CHATS: &str = "NOT s.hidden AND NOT s.archived
                      ELSE 1 END
            ))";
 
+const ACTIVITY: &str = "MAX(COALESCE(s.last_activity_at, s.started_at),
+    COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = s.id), s.started_at))";
+
 const UNREAD: &str = "s.last_read_at IS NOT NULL AND
     (s.last_read_at = 0 OR COALESCE(s.last_activity_at, s.started_at) > s.last_read_at
      OR EXISTS (SELECT 1 FROM messages WHERE session_id = s.id AND timestamp > s.last_read_at))";
@@ -83,21 +87,75 @@ pub fn unread_count(connection: &Connection) -> Option<usize> {
         .ok()
 }
 
+pub struct HistoryPage {
+    pub rows: Vec<HistoryRow>,
+    pub cursor: Option<String>,
+}
+
+pub struct HistoryRow {
+    pub id: String,
+    pub title: Option<String>,
+    pub source: Option<ChatSource>,
+    pub activity: Option<f64>,
+    pub started: Option<f64>,
+    pub empty: bool,
+    pub running: bool,
+    pub pinned: Option<bool>,
+    pub unread: Option<bool>,
+    pub revision: Option<u64>,
+}
+
+impl HistoryRow {
+    pub fn from_gateway(row: &Value) -> Option<Self> {
+        if row["source"] == "cron" {
+            return None;
+        }
+        Some(Self {
+            id: row["id"]
+                .as_str()
+                .or_else(|| row["session_id"].as_str())?
+                .into(),
+            title: row["title"].as_str().map(str::to_owned),
+            source: ChatSource::from_row(row),
+            activity: row["last_active_at"].as_f64(),
+            started: row["started_at"].as_f64(),
+            empty: row["message_count"].as_u64() == Some(0),
+            running: row["running"] == true,
+            pinned: row["pinned"].as_bool(),
+            unread: row["unread"].as_bool(),
+            revision: row["revision"].as_u64(),
+        })
+    }
+}
+
+impl HistoryPage {
+    pub fn from_gateway(result: &Value) -> Self {
+        let rows = result["sessions"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(HistoryRow::from_gateway)
+            .collect();
+        Self {
+            rows,
+            cursor: result["next_cursor"].as_str().map(str::to_owned),
+        }
+    }
+}
+
 pub fn history_page(
     connection: &Connection,
     query: &str,
     offset: usize,
     unread_only: bool,
-) -> Option<Value> {
+) -> rusqlite::Result<HistoryPage> {
     // Keep a compression continuation and its labels together. Forks and resets have
     // their own rows, even when their parent also has a continuation.
     let created = created_source_column(connection);
     let filter = if unread_only { UNREAD } else { "1" };
     let mut query_rows = connection.prepare_cached(&format!(
         "SELECT s.id, COALESCE(s.title, ''), s.source, s.started_at, s.message_count,
-                s.pinned, s.last_read_at, s.runtime_revision,
-                MAX(COALESCE(s.last_activity_at, s.started_at),
-                    COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = s.id), s.started_at)) AS activity,
+                s.pinned, s.last_read_at, {ACTIVITY} AS activity, s.runtime_revision,
                 {created}
          FROM sessions s
          WHERE {VISIBLE_CHATS} AND {filter}
@@ -105,26 +163,30 @@ pub fn history_page(
                 OR instr(lower(s.id), lower(?1)) > 0)
          ORDER BY s.pinned DESC, activity DESC, s.started_at DESC, s.id DESC
          LIMIT ?2 OFFSET ?3"
-    )).ok()?;
+    ))?;
     let mut rows = query_rows
         .query_map(params![query, PAGE_SIZE + 1, offset], |row| {
-            let activity: f64 = row.get(8)?;
-            let watermark: Option<f64> = row.get(6)?;
-            Ok(json!({
-                "id": row.get::<_, String>(0)?, "title": row.get::<_, String>(1)?,
-                "source": row.get::<_, String>(2)?, "created_source": row.get::<_, Option<String>>(9)?,
-                "started_at": row.get::<_, f64>(3)?,
-                "message_count": row.get::<_, Option<i64>>(4)?, "pinned": row.get::<_, bool>(5)?,
-                "unread": watermark.is_some_and(|read| read == 0.0 || activity > read),
-                "revision": row.get::<_, u64>(7)?, "last_active_at": activity,
-            }))
-        })
-        .ok()?
-        .collect::<Result<Vec<_>, _>>()
-        .ok()?;
+            let flags = Flags::read(row, 5)?;
+            Ok(HistoryRow {
+                id: row.get(0)?,
+                title: row.get(1)?,
+                source: ChatSource::from_metadata(
+                    row.get::<_, Option<String>>(2)?.as_deref(),
+                    row.get::<_, Option<String>>(9)?.as_deref(),
+                ),
+                started: row.get(3)?,
+                empty: row.get::<_, Option<i64>>(4)? == Some(0),
+                pinned: Some(flags.pinned),
+                unread: Some(flags.unread_at(0.0)),
+                revision: Some(flags.revision),
+                activity: Some(flags.activity),
+                running: false,
+            })
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
     let next = (rows.len() > PAGE_SIZE).then(|| format!("local:{}", offset + PAGE_SIZE));
     rows.truncate(PAGE_SIZE);
-    Some(json!({"sessions": rows, "next_cursor": next}))
+    Ok(HistoryPage { rows, cursor: next })
 }
 
 fn created_source_column(connection: &Connection) -> &'static str {
@@ -195,6 +257,15 @@ pub struct Flags {
 }
 
 impl Flags {
+    fn read(row: &rusqlite::Row<'_>, start: usize) -> rusqlite::Result<Self> {
+        Ok(Self {
+            pinned: row.get(start)?,
+            watermark: row.get(start + 1)?,
+            activity: row.get(start + 2)?,
+            revision: row.get(start + 3)?,
+        })
+    }
+
     pub fn unread_at(&self, listed_activity: f64) -> bool {
         self.watermark
             .is_some_and(|read| read == 0.0 || self.activity.max(listed_activity) > read)
@@ -210,27 +281,35 @@ pub fn open(profile: Option<&Path>) -> Option<Connection> {
     Some(connection)
 }
 
+pub fn metadata(
+    connection: &Connection,
+    ids: &HashSet<&str>,
+) -> rusqlite::Result<HashMap<String, (Flags, Option<ChatSource>)>> {
+    let created = created_source_column(connection);
+    let mut query = connection.prepare_cached(&format!(
+        "SELECT id, pinned, last_read_at, {ACTIVITY}, runtime_revision, source, {created}
+         FROM sessions s WHERE id IN (SELECT value FROM json_each(?))"
+    ))?;
+    query
+        .query_map([json!(ids).to_string()], |row| {
+            let flags = Flags::read(row, 1)?;
+            let source = ChatSource::from_metadata(
+                row.get::<_, Option<String>>(5)?.as_deref(),
+                row.get::<_, Option<String>>(6)?.as_deref(),
+            );
+            Ok((row.get(0)?, (flags, source)))
+        })?
+        .collect()
+}
+
 pub fn flags(connection: &Connection, session: &str) -> Option<Flags> {
     connection
-        .prepare_cached(
-            "SELECT pinned, last_read_at, MAX(COALESCE(last_activity_at, started_at), \
-             COALESCE((SELECT MAX(timestamp) FROM messages WHERE session_id = sessions.id), started_at)), \
-             runtime_revision FROM sessions WHERE id = ?",
-        )
+        .prepare_cached(&format!(
+            "SELECT pinned, last_read_at, {ACTIVITY}, runtime_revision FROM sessions s WHERE id = ?"
+        ))
         .ok()?
-        .query_row([session], |row| {
-            let watermark: Option<f64> = row.get(1)?;
-            let activity: f64 = row.get(2)?;
-            Ok(Flags {
-                pinned: row.get(0)?,
-                watermark,
-                activity,
-                revision: row.get(3)?,
-            })
-        })
-        .optional()
+        .query_row([session], |row| Flags::read(row, 0))
         .ok()
-        .flatten()
 }
 
 pub fn pinned_ids(connection: &Connection) -> Option<Vec<String>> {
@@ -270,18 +349,14 @@ mod tests {
         ").unwrap();
         assert_eq!(unread_count(&db), Some(2));
         let unread = history_page(&db, "", 0, true).unwrap();
-        let rows = unread["sessions"].as_array().unwrap();
-        assert_eq!(rows.len(), 2);
-        assert!(rows.iter().all(|row| row["unread"] == true));
-        assert!(rows.iter().any(|row| row["id"] == "1"));
+        assert_eq!(unread.rows.len(), 2);
+        assert!(unread.rows.iter().all(|row| row.unread == Some(true)));
+        assert!(unread.rows.iter().any(|row| row.id == "1"));
         let page = history_page(&db, "", 0, false).unwrap();
-        assert_eq!(page["sessions"].as_array().unwrap().len(), PAGE_SIZE);
-        assert!(
-            !page["sessions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|row| row["id"] == "1")
-        );
+        assert_eq!(page.rows.len(), PAGE_SIZE);
+        assert!(!page.rows.iter().any(|row| row.id == "1"));
+        let batch = metadata(&db, &["1", "4"].into_iter().collect()).unwrap();
+        assert_eq!(batch.len(), 2);
+        assert!(batch["4"].0.unread_at(0.0));
     }
 }

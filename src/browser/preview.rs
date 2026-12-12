@@ -571,9 +571,11 @@ fn press(view: &WebView, key: &str) -> bool {
         key if key.len() == 1 => u32::from(key.as_bytes()[0].to_ascii_uppercase()),
         _ => return false,
     };
-    let text = (key.len() == 1)
-        .then_some(key)
-        .unwrap_or(if key == "Enter" { "\r" } else { "" });
+    let text = match key {
+        "Enter" => "\r",
+        key if key.len() == 1 => key,
+        _ => "",
+    };
     let down = input(
         view,
         "Input.dispatchKeyEvent",

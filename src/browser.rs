@@ -121,8 +121,8 @@ pub struct Browser {
     pub answers: Vec<Value>,
 }
 
-impl Browser {
-    pub fn new() -> Self {
+impl Default for Browser {
+    fn default() -> Self {
         let (sender, events) = mpsc::channel();
         let data = std::env::var_os("LOCALAPPDATA")
             .map(PathBuf::from)
@@ -150,7 +150,9 @@ impl Browser {
             answers: Vec::new(),
         }
     }
+}
 
+impl Browser {
     pub fn tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|tab| tab.id == self.active)
     }

@@ -1,10 +1,12 @@
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, Read};
 use std::net::{IpAddr, SocketAddr, TcpStream};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use rune::Waker;
 use serde_json::{Value, json};
 use tungstenite::{Message, WebSocket, client::IntoClientRequest};
@@ -16,20 +18,32 @@ pub enum Event {
     Closed(String),
 }
 
+pub struct Outgoing {
+    pub message: Value,
+    pub image: Option<Arc<[u8]>>,
+}
+
+impl Outgoing {
+    pub fn encode(mut self) -> Value {
+        if let Some(bytes) = self.image {
+            self.message["params"]["content_base64"] = Value::String(STANDARD.encode(bytes));
+        }
+        self.message
+    }
+}
+
 pub struct Connection {
-    outgoing: Option<Sender<Value>>,
+    outgoing: Sender<Outgoing>,
     pub events: Receiver<Event>,
-    stopped: Receiver<()>,
 }
 
 impl Connection {
     #[cfg(all(test, windows))]
-    pub fn for_test() -> (Self, Receiver<Value>) {
+    pub fn for_test() -> (Self, Receiver<Outgoing>) {
         let (outgoing, commands) = mpsc::channel();
         let connection = Self {
-            outgoing: Some(outgoing),
+            outgoing,
             events: mpsc::channel().1,
-            stopped: mpsc::channel().1,
         };
         (connection, commands)
     }
@@ -37,37 +51,21 @@ impl Connection {
     pub fn start(wake: Waker) -> Self {
         let (outgoing, commands) = mpsc::channel();
         let (incoming, events) = mpsc::channel();
-        let (done, stopped) = mpsc::channel();
         std::thread::spawn(move || {
             if let Err(error) = dial().and_then(|socket| run(socket, commands, &incoming, &wake)) {
                 let _ = incoming.send(Event::Closed(error));
                 wake();
             }
-            let _ = done.send(());
         });
-        Self {
-            outgoing: Some(outgoing),
-            events,
-            stopped,
-        }
+        Self { outgoing, events }
     }
 
-    pub fn send(&self, message: Value) -> bool {
-        self.outgoing
-            .as_ref()
-            .is_some_and(|outgoing| outgoing.send(message).is_ok())
+    pub fn send(&self, message: Outgoing) -> bool {
+        self.outgoing.send(message).is_ok()
     }
 }
 
-impl Drop for Connection {
-    fn drop(&mut self) {
-        self.outgoing.take();
-        // Let an attached socket send its close frame without waiting for a cold gateway launch.
-        let _ = self.stopped.recv_timeout(Duration::from_millis(120));
-    }
-}
-
-fn attach(program: &OsStr) -> io::Result<Output> {
+fn run_attach(program: &OsStr) -> io::Result<Output> {
     let mut command = Command::new(program);
     if let Some(profile) = std::env::var_os("HERMES_PROFILE").filter(|p| !p.is_empty()) {
         command.arg("--profile").arg(profile);
@@ -85,14 +83,51 @@ fn attach(program: &OsStr) -> io::Result<Output> {
         .args(["gateway", "attach", "--start", "--json"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
-        .output()
+        .stdout(Stdio::piped());
+    run_launcher(&mut command, Duration::from_secs(30))
+}
+
+fn run_launcher(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+    let mut child = command.spawn()?;
+    let mut stdout = child.stdout.take().expect("launcher stdout is piped");
+    let (sender, receiver) = mpsc::channel();
+    // Drain concurrently so a full pipe cannot stall the child.
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = sender.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait()? {
+            let stdout = receiver
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                .map_err(|_| {
+                    io::Error::new(ErrorKind::TimedOut, "Hermes launcher output timed out")
+                })??;
+            return Ok(Output {
+                status,
+                stdout,
+                stderr: Vec::new(),
+            });
+        }
+        if Instant::now() >= deadline {
+            if child.kill().is_ok() {
+                let _ = child.wait();
+            }
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "Hermes launcher timed out",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 fn attach_gateway() -> io::Result<Output> {
     if let Some(program) = std::env::var_os("HERMES_BIN").filter(|value| !value.is_empty()) {
-        return attach(&program);
+        return run_attach(&program);
     }
-    let result = attach(OsStr::new("hermes"));
+    let result = run_attach(OsStr::new("hermes"));
     #[cfg(windows)]
     if result
         .as_ref()
@@ -113,7 +148,7 @@ fn attach_gateway() -> io::Result<Output> {
             .map(|home| home.join("bin").join("hermes.exe"))
             .find(|launcher| launcher.is_absolute() && launcher.is_file())
         {
-            return attach(launcher.as_os_str());
+            return run_attach(launcher.as_os_str());
         }
     }
     result
@@ -194,7 +229,7 @@ fn dial() -> Result<WebSocket<TcpStream>, String> {
 
 fn run(
     mut socket: WebSocket<TcpStream>,
-    commands: Receiver<Value>,
+    commands: Receiver<Outgoing>,
     incoming: &Sender<Event>,
     wake: &Waker,
 ) -> Result<(), String> {
@@ -206,7 +241,7 @@ fn run(
         for _ in 0..64 {
             match commands.try_recv() {
                 Ok(message) => socket
-                    .send(Message::text(message.to_string()))
+                    .send(Message::text(message.encode().to_string()))
                     .map_err(|_| disconnected())?,
                 Err(TryRecvError::Empty) => break,
                 Err(TryRecvError::Disconnected) => {
@@ -240,4 +275,41 @@ pub fn request(id: u64, method: &str, params: Value) -> Value {
 
 pub fn text<'a>(value: &'a Value, key: &str) -> &'a str {
     value[key].as_str().unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outgoing_image_is_encoded_in_gateway_params() {
+        let command = Outgoing {
+            message: request(42, "image.attach_bytes", json!({"ext":"png"})),
+            image: Some(Arc::from([1, 2, 3])),
+        };
+        assert_eq!(
+            command.encode()["params"],
+            json!({"ext":"png","content_base64":"AQID"})
+        );
+    }
+
+    #[test]
+    fn stalled_launcher_is_terminated() {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .arg("--exact")
+            .arg("gateway::tests::sleeping_launcher")
+            .arg("--ignored")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .stdin(Stdio::null());
+        let error = run_launcher(&mut command, Duration::from_millis(100)).unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::TimedOut);
+    }
+
+    #[test]
+    #[ignore = "subprocess fixture for stalled_launcher_is_terminated"]
+    fn sleeping_launcher() {
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }

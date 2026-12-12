@@ -71,6 +71,19 @@ struct Provider {
     capabilities: HashMap<String, Capabilities>,
 }
 
+fn unique_match<T>(mut candidates: impl Iterator<Item = T>) -> Option<T> {
+    let first = candidates.next()?;
+    candidates.next().is_none().then_some(first)
+}
+
+fn strings(value: &Value) -> impl Iterator<Item = &str> {
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+}
+
 impl Provider {
     fn matches(&self, provider: &str) -> bool {
         provider == self.slug
@@ -82,12 +95,12 @@ impl Provider {
         // Some gateways qualify a catalog ID with a vendor name. Only use an unambiguous
         // alias from the same provider, and keep the session's actual model ID for writes.
         self.capabilities.get(model).or_else(|| {
-            let mut candidates = self
-                .capabilities
-                .iter()
-                .filter(|(id, _)| same_model_id(id, model));
-            let (_, first) = candidates.next()?;
-            candidates.next().is_none().then_some(first)
+            unique_match(
+                self.capabilities
+                    .iter()
+                    .filter(|(id, _)| same_model_id(id, model))
+                    .map(|(_, caps)| caps),
+            )
         })
     }
 }
@@ -119,28 +132,17 @@ impl Catalog {
                 continue;
             }
             let name = row["name"].as_str().unwrap_or(slug);
-            catalog.models.extend(
-                row["models"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(|id| Model {
-                        id: id.into(),
-                        provider: slug.into(),
-                        provider_name: name.into(),
-                    }),
-            );
+            catalog
+                .models
+                .extend(strings(&row["models"]).map(|id| Model {
+                    id: id.into(),
+                    provider: slug.into(),
+                    provider_name: name.into(),
+                }));
             catalog.providers.push(Provider {
                 slug: slug.into(),
                 name: name.into(),
-                aliases: row["aliases"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect(),
+                aliases: strings(&row["aliases"]).map(str::to_owned).collect(),
                 capabilities: row["capabilities"]
                     .as_object()
                     .into_iter()
@@ -192,12 +194,11 @@ impl Catalog {
             .iter()
             .find(|entry| same_provider(entry) && entry.id == model)
             .or_else(|| {
-                let mut aliases = self
-                    .models
-                    .iter()
-                    .filter(|entry| same_provider(entry) && same_model_id(&entry.id, model));
-                let first = aliases.next()?;
-                aliases.next().is_none().then_some(first)
+                unique_match(
+                    self.models
+                        .iter()
+                        .filter(|entry| same_provider(entry) && same_model_id(&entry.id, model)),
+                )
             })?;
         let enabled = active.id.ends_with(suffix);
         let base = active.id.strip_suffix(suffix).unwrap_or(&active.id);
@@ -233,8 +234,9 @@ fn same_model_id(left: &str, right: &str) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Speed {
+    #[default]
     Normal,
     Fast,
     Ultrafast,
