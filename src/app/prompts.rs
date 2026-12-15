@@ -1,12 +1,18 @@
-use super::Desktop;
+use super::{Desktop, Request};
 use crate::gateway::text;
 use rune::TextEdit;
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use uuid::Uuid;
 
+#[derive(PartialEq)]
+enum PromptId {
+    Server(Value),
+    Clarify { id: String, generation: u64 },
+}
+
 pub struct Prompt {
-    id: Value,
+    id: PromptId,
     request_id: String,
     // Bind callbacks to this particular card, even if a queued request replaces it.
     pub key: Uuid,
@@ -48,28 +54,32 @@ impl Question {
             if locked.get(id).is_some() {
                 continue;
             }
-            let choices: Vec<String> = match &q["choices"] {
-                Value::Null => Vec::new(),
-                Value::Array(values) => values
-                    .iter()
-                    .map(|v| v.as_str().map(str::to_owned))
-                    .collect::<Option<_>>()?,
-                _ => return None,
-            };
-            let multiple = match &q["multi_select"] {
-                Value::Null => false,
-                value => value.as_bool()?,
-            };
-            pending.push(Self {
-                id: id.into(),
-                label: label.into(),
-                multiple,
-                selected: vec![false; choices.len()],
-                choices,
-                edit: TextEdit::default(),
-            });
+            pending.push(Self::parse(id, label, q)?);
         }
         (!pending.is_empty()).then_some(pending)
+    }
+
+    fn parse(id: &str, label: &str, q: &Value) -> Option<Self> {
+        let choices: Vec<String> = match &q["choices"] {
+            Value::Null => Vec::new(),
+            Value::Array(values) => values
+                .iter()
+                .map(|v| v.as_str().map(str::to_owned))
+                .collect::<Option<_>>()?,
+            _ => return None,
+        };
+        let multiple = match &q["multi_select"] {
+            Value::Null => false,
+            value => value.as_bool()?,
+        };
+        Some(Self {
+            id: id.into(),
+            label: label.into(),
+            multiple,
+            selected: vec![false; choices.len()],
+            choices,
+            edit: TextEdit::default(),
+        })
     }
 
     pub fn selected(&self, index: usize) -> bool {
@@ -150,8 +160,11 @@ impl Permission {
 
 impl Prompt {
     pub(super) fn cancelled_by(&self, data: &Value) -> bool {
+        let PromptId::Server(server_id) = &self.id else {
+            return false;
+        };
         let matches =
-            |id: &Value| id == &self.id || (!self.request_id.is_empty() && id == &self.request_id);
+            |id: &Value| id == server_id || (!self.request_id.is_empty() && id == &self.request_id);
         matches(&data["id"])
             || matches(&data["request_id"])
             || data["request_ids"]
@@ -161,9 +174,52 @@ impl Prompt {
 }
 
 impl Desktop {
-    pub(super) fn restore_prompts(&mut self, requests: &Value) {
+    // Canonical sessions send one clarify.request event per question. These
+    // prompts are answered by RPC, unlike the batch server requests.
+    pub(super) fn clarify_prompt(&mut self, data: &Value, generation: Option<u64>) {
+        let id = text(data, "prompt_id");
+        let Some(turn) = data["execution_generation"].as_u64().or(generation) else {
+            return;
+        };
+        if id.is_empty() || generation.is_some_and(|current| current != turn) {
+            return;
+        }
+        let prompt_id = PromptId::Clarify {
+            id: id.into(),
+            generation: turn,
+        };
+        if self.prompts.iter().any(|p| p.id == prompt_id) {
+            return;
+        }
+        let Some(question) = data["question"]
+            .as_str()
+            .filter(|label| !label.trim().is_empty())
+            .and_then(|label| Question::parse(id, label, data))
+        else {
+            self.error = Some("Hermes sent an invalid clarification question.".into());
+            return;
+        };
+        self.prompts.push_back(Prompt {
+            id: prompt_id,
+            request_id: String::new(),
+            key: Uuid::new_v4(),
+            kind: PromptKind::Clarify(vec![question]),
+        });
+    }
+
+    pub(super) fn settle_clarify(&mut self, data: &Value) {
+        self.prompts.retain(|p| !matches!(&p.id, PromptId::Clarify { id, generation }
+            if data["prompt_id"] == *id && data["execution_generation"].as_u64().is_none_or(|g| g == *generation)));
+    }
+
+    pub(super) fn restore_prompts(&mut self, snapshot: &Value) {
         let mut previous = std::mem::take(&mut self.prompts);
-        for request in requests.as_array().into_iter().flatten() {
+        for item in snapshot["prompts"].as_array().into_iter().flatten() {
+            if item["kind"] == "clarify" {
+                self.clarify_prompt(item, snapshot["execution_generation"].as_u64());
+            }
+        }
+        for request in snapshot["open_requests"].as_array().into_iter().flatten() {
             self.server_request(request);
         }
         for prompt in &mut self.prompts {
@@ -171,6 +227,10 @@ impl Desktop {
                 && let Some(old) = previous.iter_mut().find(|p| p.id == prompt.id)
                 && let PromptKind::Clarify(original) = &mut old.kind
             {
+                if matches!(prompt.id, PromptId::Clarify { .. }) {
+                    // Keep an in-flight answer bound to this card across a refresh.
+                    prompt.key = old.key;
+                }
                 for question in questions {
                     if let Some(prior) = original.iter_mut().find(|q| {
                         q.id == question.id
@@ -192,7 +252,10 @@ impl Desktop {
             .runtime_id()
             .is_none_or(|session| params["session_id"] != session)
             || !(id.is_string() || id.is_number())
-            || self.prompts.iter().any(|p| &p.id == id)
+            || self
+                .prompts
+                .iter()
+                .any(|p| matches!(&p.id, PromptId::Server(current) if current == id))
         {
             return;
         }
@@ -208,7 +271,7 @@ impl Desktop {
             return;
         };
         self.prompts.push_back(Prompt {
-            id: id.clone(),
+            id: PromptId::Server(id.clone()),
             request_id: text(params, "request_id").into(),
             key: Uuid::new_v4(),
             kind,
@@ -230,12 +293,32 @@ impl Desktop {
         let PromptKind::Clarify(questions) = &prompt.kind else {
             return;
         };
+        if !skip && !questions.iter().all(Question::ready) {
+            return;
+        }
+        if let PromptId::Clarify { id, generation } = &prompt.id {
+            if self
+                .requests()
+                .any(|op| matches!(op, Request::ClarifyAnswer(k) if *k == key))
+            {
+                return;
+            }
+            let Some(session) = self.runtime_id() else {
+                return;
+            };
+            let answer = if skip {
+                String::new()
+            } else {
+                questions[0].answer()
+            };
+            self.rpc(Request::ClarifyAnswer(key), "clarify.respond", json!({
+                "session_id":session, "prompt_id":id, "execution_generation":generation, "answer":answer
+            }));
+            return;
+        }
         let result = if skip {
             json!({"outcome":"cancelled"})
         } else {
-            if !questions.iter().all(Question::ready) {
-                return;
-            }
             let answers: Value = questions
                 .iter()
                 .map(|q| (q.id.clone(), Value::String(q.answer())))
@@ -264,8 +347,12 @@ impl Desktop {
     }
 
     fn finish_prompt(&mut self, result: Value) {
-        if let Some(prompt) = self.prompts.pop_front() {
-            self.wire(json!({"jsonrpc": "2.0", "id": prompt.id, "result": result}));
+        if let Some(Prompt {
+            id: PromptId::Server(id),
+            ..
+        }) = self.prompts.pop_front()
+        {
+            self.wire(json!({"jsonrpc": "2.0", "id": id, "result": result}));
         }
     }
 }
@@ -299,6 +386,87 @@ mod tests {
             {"qid":"q1","question":"Which extras?","choices":["One","Two"],"multi_select":true},
             {"qid":"q2","question":"Any notes?","choices":null}
         ]}})
+    }
+
+    fn single(id: &str) -> Value {
+        json!({"kind":"clarify","prompt_id":id,"execution_generation":7,
+            "question":"Which colors?","choices":["Red","Blue"],"multi_select":true})
+    }
+
+    fn event(kind: &str, data: Value) -> Value {
+        json!({"method":"event","params":{"session_id":"chat","type":kind,
+            "execution_generation":7,"payload":data}})
+    }
+
+    #[test]
+    fn live_clarify_answers_once_and_late_ack_leaves_next_question_open() {
+        let (mut app, commands) = setup();
+        let tx = &mut Tx::default();
+        let request = event("clarify.request", single("first"));
+        app.handle(request.clone(), tx);
+        app.handle(request, tx);
+        assert_eq!(app.prompts.len(), 1);
+        let key = app.prompts[0].key;
+        app.answer_questions(key, false);
+        assert!(commands.try_recv().is_err());
+        let question = app.question_mut(key, 0).unwrap();
+        question.choose(0);
+        question.choose(1);
+        app.answer_questions(key, false);
+        app.answer_questions(key, true);
+        let frame = commands.try_recv().unwrap().encode();
+        assert_eq!(frame["method"], "clarify.respond");
+        assert_eq!(
+            frame["params"],
+            json!({"session_id":"chat","execution_generation":7,
+            "prompt_id":"first","answer":"[\"Red\",\"Blue\"]"})
+        );
+        assert!(commands.try_recv().is_err());
+        app.handle(event("clarify.settled", json!({"prompt_id":"first"})), tx);
+        assert!(app.prompts.is_empty());
+        app.handle(event("clarify.request", single("second")), tx);
+        app.handle(
+            json!({"id":frame["id"],"result":{"status":"resolved","prompt_id":"first"}}),
+            tx,
+        );
+        assert_eq!(app.prompts.len(), 1);
+        app.answer_questions(app.prompts[0].key, true);
+        let skip = commands.try_recv().unwrap().encode();
+        assert_eq!(skip["params"]["answer"], "");
+        assert_eq!(skip["params"]["prompt_id"], "second");
+        app.handle(
+            json!({"id":skip["id"],"result":{"status":"already_resolved","prompt_id":"second"}}),
+            tx,
+        );
+        assert!(app.prompts.is_empty());
+    }
+
+    #[test]
+    fn resumed_clarify_preserves_edits_and_retries_after_a_refusal() {
+        let (mut app, commands) = setup();
+        let tx = &mut Tx::default();
+        let snapshot = json!({"session_id":"chat","stored_session_id":"stored","running":true,
+            "execution_generation":7, "usage":{"context_max":10,"context_used":2},
+            "prompts":[{"kind":"clarify","prompt_id":"note","execution_generation":7,
+                "question":"Any notes?","choices":[],"multi_select":false}],
+            "open_requests":[form()]});
+        app.open_snapshot(&snapshot, "stored", false, tx);
+        let key = app.prompts[0].key;
+        app.question_mut(key, 0).unwrap().edit = TextEdit::new("  Hello  ");
+        app.open_snapshot(&snapshot, "stored", false, tx);
+        app.answer_questions(key, false);
+        let frame = commands.try_recv().unwrap().encode();
+        assert_eq!(frame["params"]["answer"], "Hello");
+        app.handle(json!({"id":frame["id"],"error":{"message":"Retry"}}), tx);
+        assert_eq!(app.prompts.len(), 2);
+        app.answer_questions(key, false);
+        assert_eq!(
+            commands.try_recv().unwrap().encode()["params"],
+            frame["params"]
+        );
+        app.handle(event("clarify.settled", json!({"prompt_id":"note"})), tx);
+        assert_eq!(app.prompts.len(), 1);
+        assert!(matches!(app.prompts[0].id, PromptId::Server(_)));
     }
 
     #[test]
@@ -343,7 +511,7 @@ mod tests {
         app.question_mut(old, 2).unwrap().edit = TextEdit::new("Keep this");
         let mut replay = form();
         replay["params"]["answers"] = json!({"q0":"A","q1":null});
-        app.restore_prompts(&json!([replay]));
+        app.restore_prompts(&json!({"open_requests":[replay]}));
         assert!(app.question_mut(old, 0).is_none());
         let key = app.prompts[0].key;
         app.answer_questions(key, false);

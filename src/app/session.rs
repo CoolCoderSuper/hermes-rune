@@ -215,7 +215,7 @@ impl Desktop {
             item.source = source;
             item.revision = result["revision"].as_u64().unwrap_or(item.revision);
         }
-        self.restore_prompts(&result["open_requests"]);
+        self.restore_prompts(result);
     }
 
     pub(super) fn resume_stream(
@@ -403,6 +403,11 @@ impl Desktop {
                     resync = true;
                 }
             }
+            "clarify.request" if !background => {
+                let turn = generation.or(chat.generation);
+                self.clarify_prompt(data, turn);
+            }
+            "clarify.settled" if !background => self.settle_clarify(data),
             "request.cancel" | "approval.cancelled" if !background => {
                 self.prompts.retain(|pending| !pending.cancelled_by(data));
             }
