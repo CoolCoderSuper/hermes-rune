@@ -5,6 +5,7 @@ mod history;
 mod models;
 mod rpc;
 mod session;
+pub mod tasks;
 
 use rpc::Request;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -173,6 +174,8 @@ pub struct SendConfirmation {
 
 #[derive(Default)]
 pub struct Desktop {
+    pub message_nav: crate::ui::MessageNav,
+    pub tasks: tasks::Tasks,
     pub history: history::History,
     pub selection: models::ModelSelection,
     pub link: Link,
@@ -240,6 +243,7 @@ impl Desktop {
             }
         }
         self.link = Link::Offline(reason);
+        self.tasks.running_processes(&Value::Null);
         self.connection = None;
         // Retain the profile for offline drafts and detect profile changes on reconnect.
         self.history.disconnect();
@@ -297,7 +301,7 @@ impl Desktop {
     }
 
     #[cfg(windows)]
-    fn sync_browser_session(&mut self) {
+    pub(crate) fn sync_browser_session(&mut self) {
         let session = self.runtime_id().map(str::to_owned);
         self.browser.set_session(session.as_deref());
     }
@@ -436,6 +440,7 @@ impl Desktop {
             .map(|chat| &chat.talk)
             .chain(self.recent_transcripts.iter())
             .chain(self.opening_talk.iter())
+            .chain(self.tasks.reader.iter().map(|r| &r.talk))
             .flat_map(|talk| talk.messages.iter())
             .filter_map(|message| match message {
                 Message::User { id, .. } => Some(id.as_str()),
@@ -488,6 +493,8 @@ impl Desktop {
     }
 
     fn leave(&mut self) {
+        self.message_nav = Default::default();
+        self.tasks = Default::default();
         self.find = Default::default();
         self.view.media.viewing = None;
         self.opening_talk = None;
@@ -495,6 +502,7 @@ impl Desktop {
             !matches!(
                 operation,
                 Request::TranscriptPreview(_)
+                    | Request::Task(..)
                     | Request::ContextBreakdown(_)
                     | Request::Models { .. }
                     | Request::Interrupt { .. }
@@ -678,6 +686,14 @@ impl Desktop {
 }
 
 impl TimelineHost for Desktop {
+    fn reply_blocks(
+        &self,
+        key: &str,
+        src: &str,
+        render: &dyn Fn(std::ops::Range<usize>) -> rune::El,
+    ) -> Option<rune::El> {
+        crate::ui::deliveries(key, src, render)
+    }
     fn user_status_version(&self, id: &str) -> u64 {
         opencode_kit::model::user_created(id).unwrap_or_default() as u64
     }
@@ -724,6 +740,11 @@ impl TimelineHost for Desktop {
         }
     }
     fn transcript(&self, session: &str) -> Option<&Transcript> {
+        if let Some(reader) = &self.tasks.reader
+            && reader.talk.session == session
+        {
+            return Some(&reader.talk);
+        }
         match &self.conversation {
             Conversation::Chat(chat) if chat.talk.session == session => Some(&chat.talk),
             _ => self
@@ -736,6 +757,15 @@ impl TimelineHost for Desktop {
         self.is_session_live(&transcript.session)
     }
     fn is_session_live(&self, id: &str) -> bool {
+        if let Some(reader) = &self.tasks.reader
+            && reader.talk.session == id
+        {
+            return self
+                .tasks
+                .agents
+                .iter()
+                .any(|a| a.id == reader.child && a.live);
+        }
         matches!(&self.conversation, Conversation::Chat(chat) if chat.talk.session == id && !matches!(chat.turn, Turn::Idle))
     }
     fn find_row_version(&self, key: &str) -> u64 {
@@ -876,6 +906,7 @@ pub fn poll(desktop: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
         changed |= desktop.follow_notification();
     }
     if matches!(desktop.link, Link::Connected) {
+        desktop.poll_tasks(tx);
         if now >= desktop.history.live_due {
             desktop.live_history();
         }
@@ -887,7 +918,7 @@ pub fn poll(desktop: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
     if changed && let Some(wake) = &desktop.waker {
         wake();
     }
-    changed | session_view::poll(desktop, now, tx)
+    changed | desktop.track_message(tx) | session_view::poll(desktop, now, tx)
 }
 
 pub fn on_key(desktop: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -909,6 +940,10 @@ pub fn on_key(desktop: &mut Desktop, event: &KeyEvent, tx: &mut Tx) -> bool {
     {
         desktop.selection.picker = false;
         desktop.selection.effort_picker = false;
+    } else if event.key == Key::Escape && desktop.tasks.open {
+        if desktop.tasks.reader.take().is_none() {
+            desktop.tasks.open = false;
+        }
     } else {
         return event.key == Key::Escape && desktop.stop();
     }

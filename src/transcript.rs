@@ -15,6 +15,15 @@ use crate::gateway::text;
 pub const MAX_IMAGE_BYTES: usize = 25 * 1024 * 1024;
 
 pub fn from_snapshot(id: &str, snapshot: &Value, profile: Option<&Path>) -> Transcript {
+    child_snapshot(id, snapshot, profile, false)
+}
+
+pub fn child_snapshot(
+    id: &str,
+    snapshot: &Value,
+    profile: Option<&Path>,
+    live: bool,
+) -> Transcript {
     let raw = snapshot["messages"]
         .as_array()
         .map_or(&[][..], Vec::as_slice);
@@ -43,6 +52,10 @@ pub fn from_snapshot(id: &str, snapshot: &Value, profile: Option<&Path>) -> Tran
             .filter(|time| time.is_finite() && *time > 0.0)
             .map_or(0, |time| (time * 1000.0).round() as i64);
         match text(row, "role") {
+            "user" if report_kind(row, &content).is_some() => {
+                finish(&mut talk, reply_at);
+                reply_at = 0;
+            }
             "user"
                 if row["display_kind"] == "steer"
                     || !content.trim_start().starts_with("[System:") =>
@@ -109,10 +122,22 @@ pub fn from_snapshot(id: &str, snapshot: &Value, profile: Option<&Path>) -> Tran
                     at,
                 );
             }
+            "system" if row["row_kind"] == "compaction" => {
+                finish(&mut talk, reply_at);
+                chunk(
+                    &mut talk,
+                    &format!("**Context summary**\n\n{content}"),
+                    false,
+                    at,
+                );
+                finish(&mut talk, at);
+            }
             _ => {}
         }
     }
-    finish(&mut talk, reply_at);
+    if !live {
+        finish(&mut talk, reply_at);
+    }
     talk
 }
 
@@ -236,15 +261,33 @@ fn message_text(content: &Value) -> String {
         .join("\n")
 }
 
+pub fn report_kind(row: &Value, body: &str) -> Option<&'static str> {
+    match text(row, "display_kind") {
+        "async_delegation_complete" => Some("Delegation"),
+        "process_complete" => Some("Process"),
+        "steer" => None,
+        _ if body
+            .trim_start()
+            .lines()
+            .next()
+            .is_some_and(|line| line.starts_with("[ASYNC DELEGATION ") && line.ends_with(']')) =>
+        {
+            Some("Delegation")
+        }
+        _ => None,
+    }
+}
+
 pub fn current_input(pending: &[Value], generation: Option<u64>) -> Option<String> {
     let entry = pending.iter().find(|entry| {
         entry["status"] == "started"
-            && entry["display_kind"] != "hidden"
+            && !matches!(text(entry, "display_kind"), "hidden" | "internal")
+            && entry["display_metadata"]["model_only"] != true
             && entry["steering"] != true
             && entry["execution_generation"].as_u64() == generation
     })?;
     let text = message_text(&entry["text"]);
-    (!text.is_empty()).then_some(text)
+    (!text.is_empty() && report_kind(entry, &text).is_none()).then_some(text)
 }
 
 // Steering messages belong to the current turn, even though both use Message::User.

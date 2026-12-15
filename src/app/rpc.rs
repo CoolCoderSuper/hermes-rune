@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub(super) enum Request {
+    Task(String, super::tasks::Action),
     Hello,
     Describe,
     History {
@@ -276,6 +277,7 @@ impl Desktop {
 
     fn result(&mut self, operation: Request, result: &Value, tx: &mut Tx) {
         match operation {
+            Request::Task(session, action) => self.task_result(session, action, Ok(result)),
             #[cfg(windows)]
             Request::VaultList(request) => self.browser.vault_list(request, Some(result)),
             #[cfg(windows)]
@@ -471,6 +473,7 @@ impl Desktop {
 
     fn failed(&mut self, operation: Request, error: &str) {
         match operation {
+            Request::Task(session, action) => return self.task_result(session, action, Err(error)),
             #[cfg(windows)]
             Request::VaultList(request) => self.browser.vault_list(request, None),
             #[cfg(windows)]

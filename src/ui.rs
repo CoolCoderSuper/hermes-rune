@@ -1,7 +1,12 @@
 #[cfg(windows)]
 mod browser;
 mod composer;
+mod deliveries;
+mod messages;
+pub use messages::MessageNav;
 mod sidebar;
+mod tasks;
+pub use deliveries::deliveries;
 
 #[cfg(windows)]
 use browser::browser_sidebar;
@@ -196,6 +201,23 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         .w_full()
         .children(s.sidebar.then(|| sidebar(s, sidebar_width, &palette)))
         .children(s.sidebar.then(divider));
+    let available = width - if s.sidebar { sidebar_width } else { 0.0 };
+    let chat = |workspace: El| {
+        if !s.tasks.open || !matches!(s.conversation, Conversation::Chat(_)) {
+            workspace.child(content(s, &palette))
+        } else if available < 720.0 {
+            workspace.child(tasks::sidebar(s, &palette, None))
+        } else {
+            workspace
+                .child(content(s, &palette))
+                .child(divider())
+                .child(tasks::sidebar(
+                    s,
+                    &palette,
+                    Some((available * 0.44).clamp(355., 640.)),
+                ))
+        }
+    };
     #[cfg(windows)]
     let workspace = if s.browser.open && !s.browser.detached() && width < 850.0 {
         workspace.child(browser_sidebar(s, None))
@@ -205,10 +227,10 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
             .child(divider())
             .child(browser_sidebar(s, Some((width * 0.39).clamp(330.0, 640.0))))
     } else {
-        workspace.child(content(s, &palette))
+        chat(workspace)
     };
     #[cfg(not(windows))]
-    let workspace = workspace.child(content(s, &palette));
+    let workspace = chat(workspace);
 
     col()
         .key("desktop")
@@ -219,6 +241,7 @@ pub fn view(s: &Desktop, cx: &mut Cx<Desktop>) -> El {
         .child(header(s, cx, sidebar_width))
         .child(rule())
         .child(workspace)
+        .children(messages::tooltip(s))
         .children(overlays)
         .children(session_view::overlays(s, &palette, cx))
 }
@@ -285,6 +308,7 @@ fn header(s: &Desktop, cx: &Cx<Desktop>, sidebar_width: f32) -> El {
                 .map(|indicator| indicator.key("chat-source")),
         )
         .child(spacer())
+        .children(matches!(s.conversation, Conversation::Chat(_)).then(|| tasks::toggle(s)))
         .children(matches!(s.conversation, Conversation::Chat(_)).then(|| {
             icon_button("open-find", "Find in conversation", &ic::MAGNIFYING_GLASS)
                 .help(format!("Find in conversation ({})", keyhint("F")))
@@ -304,7 +328,12 @@ fn header(s: &Desktop, cx: &Cx<Desktop>, sidebar_width: f32) -> El {
             &ic::GLOBE,
         )
         .fill(if s.browser.open { HOVER } else { PANEL })
-        .on_press(|desktop: &mut Desktop, tx: &mut Tx| desktop.browser.toggle(tx)),
+        .on_press(|desktop: &mut Desktop, tx: &mut Tx| {
+            if !desktop.browser.detached() {
+                desktop.tasks.open = false;
+            }
+            desktop.browser.toggle(tx)
+        }),
     );
     row()
         .key("titlebar")
@@ -419,6 +448,7 @@ fn content(s: &Desktop, palette: &Pal) -> El {
                 Vec::new(),
                 None,
             ))
+            .children(messages::rail(s, talk))
     } else if matches!(s.conversation, Conversation::Opening(_)) {
         col()
             .grow(1.0)
@@ -446,6 +476,7 @@ fn content(s: &Desktop, palette: &Pal) -> El {
                 .px(CHAT_SIDE_PADDING)
                 .pb(20.0)
                 .gap(9.0)
+                .children(tasks::panel(s))
                 .children(s.permissions.front().map(approval))
                 .children(s.selection.confirmation.as_ref().map(|confirmation| {
                     framed(col().padding(12.0).gap(7.0).fill(PANEL))

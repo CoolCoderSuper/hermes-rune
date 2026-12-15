@@ -688,12 +688,13 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
             crate::copied::current(s), media.get_or_init(&make_media).clone(), &tips, prompt, links.clone(), wrap,
         )
     };
-    let video_el = if !streaming && scan.is_none_or(|sc| sc.has(FLAG_VIDEO)) {
+    let blocks = s.reply_blocks(row_key, src, &|range| render_seg('b', range, ""));
+    let video_el = if blocks.is_none() && !streaming && scan.is_none_or(|sc| sc.has(FLAG_VIDEO)) {
         crate::video::reply(s, p, session, row_key, src, streaming, |range, suffix| render_seg('v', range, suffix))
     } else {
         None
     };
-    let media_el = if video_el.is_none()
+    let media_el = if blocks.is_none() && video_el.is_none()
         && !streaming
         && s.transcript_media()
         && scan.is_none_or(|sc| sc.has(FLAG_TICK))
@@ -703,7 +704,7 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
     } else {
         None
     };
-    let (el, row_max_w, row_pl) = video_el
+    let (el, row_max_w, row_pl) = blocks.or(video_el)
         .or(media_el)
         .map_or_else(|| render(src, hits, s.find_markdown_highlights(p, row_key)), |v| (v, col_w, 0.0));
     let el = match message {

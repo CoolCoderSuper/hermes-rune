@@ -218,6 +218,55 @@ pub fn chat_source(connection: &Connection, id: &str) -> Option<ChatSource> {
         .ok()?
 }
 
+// The gateway roster only contains active children. Recover saved IDs through
+// delegation and compression edges, leaving transcript authorization to Hermes.
+pub fn subagents(
+    connection: &Connection,
+    session: &str,
+) -> rusqlite::Result<Vec<crate::app::tasks::Agent>> {
+    use crate::app::tasks::Agent;
+    let mut query = connection.prepare_cached(
+        "WITH RECURSIVE roots(id) AS (
+            SELECT ?1 UNION
+            SELECT p.id FROM roots r JOIN sessions s ON s.id=r.id
+              JOIN sessions p ON p.id=s.parent_session_id
+            WHERE p.end_reason='compression' AND s.source!='tool'
+              AND p.id NOT IN (coalesce(json_extract(s.model_config,'$._branched_from'),''),
+                coalesce(json_extract(s.model_config,'$._delegate_from'),''),
+                coalesce(json_extract(s.model_config,'$._reset_from'),''))
+        ), tree(id,depth) AS (
+            SELECT id,0 FROM roots UNION ALL
+            SELECT s.id,t.depth+(json_extract(s.model_config,'$._delegate_from')=t.id)
+            FROM tree t JOIN sessions s ON s.parent_session_id=t.id
+            JOIN sessions p ON p.id=t.id
+            WHERE s.source='subagent' AND t.depth<32
+              AND (json_extract(s.model_config,'$._delegate_from')=t.id OR
+                  (t.depth>0 AND p.end_reason='compression' AND
+                   json_extract(s.model_config,'$._subagent_id')=json_extract(p.model_config,'$._subagent_id')))
+        )
+        SELECT json_extract(s.model_config,'$._subagent_id'),s.title,t.depth,s.end_reason
+        FROM tree t JOIN sessions s ON s.id=t.id
+        WHERE t.depth>0 AND json_extract(s.model_config,'$._subagent_id') IS NOT NULL
+        ORDER BY s.started_at DESC")?;
+    query
+        .query_map([session], |row| {
+            let reason = row.get::<_, Option<String>>(3)?.unwrap_or_default();
+            Ok(Agent {
+                id: row.get(0)?,
+                goal: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                depth: row.get::<_, usize>(2)?.saturating_sub(1),
+                status: match reason.as_str() {
+                    "error" | "failed" => "failed",
+                    "interrupted" | "cancelled" => "stopped",
+                    _ => "finished",
+                }
+                .into(),
+                ..Default::default()
+            })
+        })?
+        .collect()
+}
+
 pub fn preview(connection: &Connection, session: &str) -> Option<Value> {
     let mut query = connection
         .prepare_cached(

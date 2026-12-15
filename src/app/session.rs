@@ -186,6 +186,8 @@ impl Desktop {
         }
         self.selection.apply_info(&result["info"]);
         self.opening_talk = None;
+        self.tasks
+            .snapshot(runtime_id, stored, self.history.db.as_ref());
         self.conversation = Conversation::Chat(Box::new(chat));
         self.refresh_find();
         // Cold resumes can omit usage even when the gateway has a measured reading.
@@ -308,6 +310,17 @@ impl Desktop {
                     .retain(|_, (_, op)| !matches!(op, Request::ContextBreakdown(_)));
             }
             chat.usage = Some(usage);
+        }
+        if !background
+            && matches!(
+                kind,
+                "message.start" | "subagent.start" | "subagent.complete"
+            )
+        {
+            self.tasks.due = 0.0;
+        }
+        if !background && kind.starts_with("subagent.") {
+            self.tasks.observe(kind, data);
         }
         let mut reorder = false;
         if let Some(entry) = self

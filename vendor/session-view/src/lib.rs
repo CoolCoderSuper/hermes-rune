@@ -386,6 +386,10 @@ pub trait TimelineHost: Sized + 'static {
     fn rewrite_markdown(_src: &str) -> Option<String> {
         None
     }
+    /// Render host-specific delivery blocks, keeping ordinary Markdown in the timeline renderer.
+    fn reply_blocks(&self, _key: &str, _src: &str, _render: &dyn Fn(std::ops::Range<usize>) -> El) -> Option<El> {
+        None
+    }
     /// Extra hover buttons for a finished code block in `language` holding `source`, drawn left
     /// of its Copy button (a host's plugins' code block actions). Markdown draws code blocks
     /// without the host's state, so these come from what the host registered up front.
