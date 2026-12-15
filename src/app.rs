@@ -3,6 +3,7 @@ mod composer;
 mod drafts;
 mod history;
 mod models;
+pub mod prompts;
 mod rpc;
 mod session;
 pub mod tasks;
@@ -153,14 +154,6 @@ impl ComposerDraft {
     }
 }
 
-pub struct Permission {
-    id: Value,
-    request_id: String,
-    pub title: String,
-    pub detail: String,
-    pub options: Vec<(String, String)>,
-}
-
 pub struct ModelConfirmation {
     model: Model,
     pub message: String,
@@ -186,6 +179,7 @@ pub struct Desktop {
     pub find: crate::find::Find,
     drafts: drafts::DraftStore,
     focused: bool,
+    pending_read: Option<(String, f64)>,
     unseen_reply: Option<String>,
     main_window: Option<rune::WindowHandle>,
     #[cfg(windows)]
@@ -197,7 +191,7 @@ pub struct Desktop {
     #[cfg(windows)]
     pub browser: crate::browser::Browser,
     pub send_confirmation: Option<SendConfirmation>,
-    pub permissions: VecDeque<Permission>,
+    pub prompts: VecDeque<prompts::Prompt>,
     saved_drafts: HashMap<String, ComposerDraft>,
     save_due: Option<f64>,
     background_chats: HashMap<String, Box<Chat>>,
@@ -248,7 +242,7 @@ impl Desktop {
         // Retain the profile for offline drafts and detect profile changes on reconnect.
         self.history.disconnect();
         self.selection.disconnect();
-        self.permissions.clear();
+        self.prompts.clear();
         self.send_confirmation = None;
         self.background_chats.clear();
         self.recent_transcripts.clear();
@@ -353,12 +347,6 @@ impl Desktop {
 
     pub fn window_focus(&mut self, focused: bool, _: &mut Tx) {
         self.focused = focused;
-        if focused
-            && let Some(id) = self.unseen_reply.take()
-            && self.active_session_id() == Some(&id)
-        {
-            self.write_sidebar_flag(&id, SidebarFlag::Unread, false, true);
-        }
     }
 
     pub fn bind_window(&mut self, window: rune::WindowHandle) {
@@ -493,6 +481,8 @@ impl Desktop {
     }
 
     fn leave(&mut self) {
+        self.pending_read = None;
+        self.unseen_reply = None;
         self.message_nav = Default::default();
         self.tasks = Default::default();
         self.find = Default::default();
@@ -524,7 +514,7 @@ impl Desktop {
         self.prune_user_messages();
         self.history.menu = None;
         self.selection.leave_chat();
-        self.permissions.clear();
+        self.prompts.clear();
         self.send_confirmation = None;
         self.error = None;
     }
@@ -553,7 +543,6 @@ impl Desktop {
             return;
         }
         if self.active_session_id() == Some(id) {
-            self.mark_open_chat_read(id);
             return;
         }
         self.switch_draft(id);
@@ -583,7 +572,6 @@ impl Desktop {
         }
         if matches!(self.link, Link::Connected) {
             self.snapshot(true);
-            self.mark_open_chat_read(id);
         }
     }
 
@@ -593,69 +581,6 @@ impl Desktop {
             "session.transcript",
             json!({"session_id": id, "order": "latest", "limit": 20}),
         );
-    }
-
-    pub fn approve(&mut self, option: Option<String>) {
-        if let Some(permission) = self.permissions.pop_front() {
-            let choice = option
-                .filter(|id| {
-                    permission
-                        .options
-                        .iter()
-                        .any(|(available, _)| available == id)
-                })
-                .unwrap_or_else(|| "deny".into());
-            self.wire(json!({"jsonrpc": "2.0", "id": permission.id, "result": {"choice": choice}}));
-        }
-    }
-
-    fn server_request(&mut self, request: &Value) {
-        let params = &request["params"];
-        if self.runtime_id() != params["session_id"].as_str() {
-            return;
-        }
-        if request["method"] != "approval" {
-            self.error = Some(
-                "Hermes is waiting for input. Open this chat in Hermes Desktop to answer.".into(),
-            );
-            return;
-        }
-        let id = request["id"].clone();
-        if self.permissions.iter().any(|pending| pending.id == id) {
-            return;
-        }
-        let detail = ["command", "path", "host", "risk"]
-            .into_iter()
-            .map(|key| text(params, key))
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut options = Vec::new();
-        for (value, label) in [
-            ("once", "Allow once"),
-            ("session", "Allow for this chat"),
-            ("always", "Always allow"),
-            ("deny", "Deny"),
-        ] {
-            if value == "deny"
-                || params["choices"]
-                    .as_array()
-                    .is_some_and(|choices| choices.iter().any(|choice| choice == value))
-            {
-                options.push((value.into(), label.into()));
-            }
-        }
-        self.permissions.push_back(Permission {
-            id,
-            request_id: text(params, "request_id").into(),
-            title: params["description"]
-                .as_str()
-                .filter(|description| !description.is_empty())
-                .unwrap_or("Tool approval")
-                .into(),
-            detail,
-            options,
-        });
     }
 
     fn runtime_id(&self) -> Option<&str> {
@@ -677,9 +602,6 @@ impl Desktop {
             self.read_transcript_preview(id);
         }
         self.snapshot(true);
-        if let Some(id) = opening {
-            self.mark_open_chat_read(&id);
-        }
         self.history(false);
         self.live_history();
     }
@@ -907,6 +829,7 @@ pub fn poll(desktop: &mut Desktop, now: f64, tx: &mut Tx) -> bool {
     }
     if matches!(desktop.link, Link::Connected) {
         desktop.poll_tasks(tx);
+        desktop.read_visible_reply(tx);
         if now >= desktop.history.live_due {
             desktop.live_history();
         }

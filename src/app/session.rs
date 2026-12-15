@@ -1,4 +1,4 @@
-use super::{Chat, ContextUsage, Conversation, Desktop, Request, SidebarFlag, Turn};
+use super::{Chat, ContextUsage, Conversation, Desktop, Request, Turn};
 use crate::chat_source::ChatSource;
 use crate::gateway::text;
 use crate::{sidebar_state, transcript};
@@ -189,6 +189,14 @@ impl Desktop {
         self.tasks
             .snapshot(runtime_id, stored, self.history.db.as_ref());
         self.conversation = Conversation::Chat(Box::new(chat));
+        if opening
+            || self.unseen_reply.as_deref() == Some(stored)
+            || self
+                .sidebar_flags(stored)
+                .is_some_and(|f| f.watermark.is_some_and(|read| read > 0.0) && f.unread_at(0.0))
+        {
+            self.pending_read = Some((stored.to_owned(), self.clock + 0.15));
+        }
         self.refresh_find();
         // Cold resumes can omit usage even when the gateway has a measured reading.
         // Supersede old requests so a late reply cannot replace a newer snapshot.
@@ -207,10 +215,7 @@ impl Desktop {
             item.source = source;
             item.revision = result["revision"].as_u64().unwrap_or(item.revision);
         }
-        self.permissions.clear();
-        for request in result["open_requests"].as_array().into_iter().flatten() {
-            self.server_request(request);
-        }
+        self.restore_prompts(&result["open_requests"]);
     }
 
     pub(super) fn resume_stream(
@@ -378,7 +383,7 @@ impl Desktop {
                     self.finish_background(&stored, &chat);
                     return;
                 }
-                self.permissions.clear();
+                self.prompts.clear();
                 if let Some(error) = data["error"].as_str().filter(|error| !error.is_empty()) {
                     self.error = Some(error.into());
                 }
@@ -399,17 +404,7 @@ impl Desktop {
                 }
             }
             "request.cancel" | "approval.cancelled" if !background => {
-                let cancelled = data.get("request_ids").and_then(Value::as_array);
-                self.permissions.retain(|pending| {
-                    let id = pending.id.as_str().unwrap_or_default();
-                    text(data, "id") != id
-                        && text(data, "request_id") != id
-                        && text(data, "request_id") != pending.request_id
-                        && !cancelled.is_some_and(|ids| {
-                            ids.iter()
-                                .any(|value| value == id || value == &pending.request_id)
-                        })
-                });
+                self.prompts.retain(|pending| !pending.cancelled_by(data));
             }
             "error" if !background => {
                 if let Some(error) = data["message"].as_str().or_else(|| data["error"].as_str()) {
@@ -437,14 +432,13 @@ impl Desktop {
         if let Some(id) = completed {
             #[cfg(windows)]
             self.notify_completion(&id, data);
-            if !self.focused {
+            if !self.reply_visible(&id)
+                && !self
+                    .sidebar_flags(&id)
+                    .is_some_and(|f| f.watermark == Some(0.0))
+            {
                 self.mark_background_reply(&id);
                 self.unseen_reply = Some(id);
-            } else if self
-                .sidebar_flags(&id)
-                .is_some_and(|flags| flags.unread_at(0.0) && flags.watermark != Some(0.0))
-            {
-                self.write_sidebar_flag(&id, SidebarFlag::Unread, false, true);
             }
         }
         if resync {

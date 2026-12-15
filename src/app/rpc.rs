@@ -342,6 +342,12 @@ impl Desktop {
                     }
                     item.revision = result["revision"].as_u64().unwrap_or(item.revision);
                 }
+                if let Conversation::Chat(chat) = &mut self.conversation
+                    && chat.stored_id == id
+                    && let Some(revision) = result["revision"].as_u64()
+                {
+                    chat.revision = chat.revision.max(revision);
+                }
                 self.sort_history();
                 self.update_unread();
             }
@@ -622,6 +628,48 @@ mod tests {
         app.disconnect("closed".into());
         assert_eq!(app.draft.edit.text, "unsent");
         assert!(app.pending.is_empty());
+    }
+
+    #[test]
+    fn selecting_or_focusing_an_undrawn_reply_does_not_read_it() {
+        let mut app = Desktop::new();
+        let (connection, commands) = Connection::for_test();
+        app.connection = Some(connection);
+        app.link = Link::Connected;
+        let mut tx = Tx::default();
+        app.history.items.push(super::super::HistoryItem {
+            id: "a".into(),
+            unread: true,
+            ..Default::default()
+        });
+        app.select("a");
+        assert!(
+            commands
+                .try_iter()
+                .all(|cmd| cmd.encode()["method"] != "session.mutate")
+        );
+        app.pending.clear();
+        app.open_snapshot(
+            &json!({"session_id":"a", "subscription_id":"sub", "messages":[
+            {"role":"assistant","content":"Unread reply"}
+        ],"usage":{"context_used":1,"context_max":2}}),
+            "a",
+            true,
+            &mut tx,
+        );
+        app.clock = 1.0;
+        app.window_focus(false, &mut tx);
+        app.read_visible_reply(&mut tx);
+        app.window_focus(true, &mut tx);
+        app.read_visible_reply(&mut tx);
+        assert!(app.pending_read.is_some());
+        assert!(
+            commands
+                .try_iter()
+                .all(|cmd| cmd.encode()["method"] != "session.mutate")
+        );
+        app.set_sidebar_flag("a", SidebarFlag::Unread, true);
+        assert!(app.pending_read.is_none());
     }
 
     #[test]

@@ -1,6 +1,7 @@
 #[cfg(windows)]
 mod browser;
 mod composer;
+mod questions;
 mod deliveries;
 mod messages;
 pub use messages::MessageNav;
@@ -29,9 +30,8 @@ use session_view::{
     palette::{Pal, pal},
 };
 
-use crate::app::{
-    Conversation, Desktop, HistoryItem, HistoryMenu, Link, Permission, SidebarFlag, Turn,
-};
+use crate::app::prompts::{Permission, PromptKind};
+use crate::app::{Conversation, Desktop, HistoryItem, HistoryMenu, Link, SidebarFlag, Turn};
 use crate::chat_source::ChatSource;
 use crate::model_options::Speed;
 
@@ -477,7 +477,10 @@ fn content(s: &Desktop, palette: &Pal) -> El {
                 .pb(20.0)
                 .gap(9.0)
                 .children(tasks::panel(s))
-                .children(s.permissions.front().map(approval))
+                .children(s.prompts.front().map(|prompt| match &prompt.kind {
+                    PromptKind::Approval(permission) => approval(prompt.key, permission),
+                    PromptKind::Clarify(form) => questions::card(prompt.key, form),
+                }))
                 .children(s.selection.confirmation.as_ref().map(|confirmation| {
                     framed(col().padding(12.0).gap(7.0).fill(PANEL))
                         .child(label(&confirmation.message, BODY, AMBER).wrap())
@@ -576,7 +579,7 @@ fn notice(message: &str, reconnect: bool) -> El {
     }
 }
 
-fn approval(request: &Permission) -> El {
+fn approval(key: uuid::Uuid, request: &Permission) -> El {
     framed(col().key("approval").padding(12.0).gap(8.0).fill(PANEL))
         .child(
             row()
@@ -599,12 +602,12 @@ fn approval(request: &Permission) -> El {
                 .children(request.options.iter().map(|(id, name)| {
                     let choice = id.clone();
                     button(id, name).on_press(move |desktop: &mut Desktop| {
-                        desktop.approve(Some(choice.clone()))
+                        desktop.approve(key, Some(choice.clone()))
                     })
                 }))
                 .child(
                     button("cancel-permission", "Cancel request")
-                        .on_press(|desktop: &mut Desktop| desktop.approve(None)),
+                        .on_press(move |desktop: &mut Desktop| desktop.approve(key, None)),
                 ),
         )
 }

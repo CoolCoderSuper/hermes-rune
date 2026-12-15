@@ -158,6 +158,10 @@ impl Desktop {
 
     pub fn set_sidebar_flag(&mut self, id: &str, flag: SidebarFlag, value: bool) {
         self.history.menu = None;
+        if flag == SidebarFlag::Unread && self.active_session_id() == Some(id) {
+            self.pending_read = None;
+            self.unseen_reply = None;
+        }
         self.write_sidebar_flag(id, flag, value, true);
     }
 
@@ -185,6 +189,17 @@ impl Desktop {
                     .map(|item| item.revision)
             })
             .unwrap_or(0);
+        self.send_sidebar_flag(id, flag, value, retry, revision);
+    }
+
+    fn send_sidebar_flag(
+        &mut self,
+        id: &str,
+        flag: SidebarFlag,
+        value: bool,
+        retry: bool,
+        revision: u64,
+    ) {
         self.rpc(
             Request::Sidebar { id: id.into(), flag, value, retry },
             "session.mutate",
@@ -208,14 +223,53 @@ impl Desktop {
         }
     }
 
-    pub(super) fn mark_open_chat_read(&mut self, id: &str) {
-        let item = self.history.items.iter().find(|item| item.id == id);
-        let unread = self.sidebar_flags(id).map_or_else(
+    pub(super) fn reply_visible(&self, id: &str) -> bool {
+        self.focused
+            && self.active_session_id() == Some(id)
+            && self.ends().at_end(id)
+            && !self.ends().due(id)
+            && self.ends().recall.marks(id).tail_in_overscan(0.0, -2.0)
+    }
+
+    pub(super) fn read_visible_reply(&mut self, tx: &mut Tx) {
+        let Some((id, after)) = self.pending_read.as_ref() else {
+            return;
+        };
+        if self.clock < *after {
+            tx.wake_after(Duration::from_millis(160));
+            return;
+        }
+        let Conversation::Chat(chat) = &self.conversation else {
+            return;
+        };
+        if chat.stored_id != *id
+            || chat.subscription.is_none()
+            || chat.talk.messages.is_empty()
+            || !self.reply_visible(id)
+            || self.requests().any(|r| match r {
+                Request::Snapshot { requested, .. } => requested == id,
+                Request::Sidebar { id: target, .. } => target == id,
+                _ => false,
+            })
+        {
+            return;
+        }
+        let flags = self.sidebar_flags(id);
+        let item = self.history.items.iter().find(|item| item.id == *id);
+        let unread = flags.as_ref().map_or_else(
             || item.is_some_and(|item| item.unread),
-            |flags| flags.unread_at(item.map_or(0.0, |item| item.listed_activity)),
+            |flags| {
+                flags.unread_at(item.map_or(0.0, |item| item.listed_activity))
+                    && flags.revision <= chat.revision
+            },
         );
+        let revision = flags.map_or(chat.revision, |flags| flags.revision);
+        let id = id.clone();
+        self.pending_read = None;
+        self.unseen_reply = None;
         if unread {
-            self.write_sidebar_flag(id, SidebarFlag::Unread, false, true);
+            // A newer revision could include a message the user has never seen.
+            self.send_sidebar_flag(&id, SidebarFlag::Unread, false, false, revision);
         }
     }
 
