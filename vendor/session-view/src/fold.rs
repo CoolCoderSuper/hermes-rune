@@ -5,9 +5,14 @@
 //! Opening grows the row down on the fold's spring (`Timeline disclosures`), with its top held
 //! where it is, so a timeline pinned to its end doesn't scroll the prompt's start away. Closing a
 //! prompt whose top is scrolled above the timeline holds the toggle where it was pressed instead.
+//!
+//! Opened, Show less never scrolls out under the composer: while the prompt runs on below the
+//! timeline its toggle holds just above the activity row (`jump::prompt_clearance`), on a band of the
+//! bubble's colour, and lands back on the bubble's own bottom edge as that scrolls up to it.
 
 use rune::{Color, El, Tx, col, el, icon, row, text};
 use rune_theme_opencode::icons as ic;
+use rustc_hash::FxHashMap;
 
 use crate::TimelineHost;
 use crate::focus::FocusExt;
@@ -20,6 +25,10 @@ pub const OVER: usize = 12;
 pub const SHOW: usize = 8;
 /// The fade at the folded edge (Desktop's mask: the last 40 px).
 pub const FADE: f32 = 40.0;
+/// The soft edge over an opened prompt's pinned Show less, so words slide under it.
+const VEIL: f32 = 32.0;
+/// How far a pinned band holds before its veil shows whole.
+const SETTLE: f32 = 8.0;
 
 thread_local! {
     static VIEWPORT_W: std::cell::Cell<f32> = const { std::cell::Cell::new(CONTENT_W + 48.0) };
@@ -56,9 +65,8 @@ fn clamped_viewport_bits(r: [f32; 4]) -> u32 {
     r[2].clamp(0.0, default_viewport()).to_bits()
 }
 
-/// Reads `f` from the held `"timeline"` growth stack (`.hold_landing_width()`) so opening or
-/// closing a side panel resolves the landing wrap width on Frame 0 instead of an outer pane frame;
-/// falls back to `timeline_frame` or `scroll-{session}` before `"timeline"` first lays out.
+/// Read the same width the timeline wraps at as the split moves. Fall back to the
+/// outer frame or `scroll-{session}` before the growth stack first lays out.
 fn read_timeline_width<S: TimelineHost, T: PartialEq + 'static>(
     s: &S,
     session: &str,
@@ -71,8 +79,7 @@ fn read_timeline_width<S: TimelineHost, T: PartialEq + 'static>(
 }
 
 /// Timeline viewport width for prompt folding (clamped to the content column so wide window
-/// resizes don't invalidate row memos). Reads the persistent held `"timeline"` stack so tab
-/// switches and side-panel springs use the landing width without per-session cache misses.
+/// resizes don't invalidate row memos).
 pub fn viewport<S: TimelineHost>(s: &S, session: &str) -> f32 {
     let v = s
         .fold_user_messages()
@@ -175,21 +182,18 @@ const FOLD_MASK_CAP: usize = 256;
 #[derive(Clone, Debug)]
 struct FoldMask {
     progress: rune::Live<f32>,
-    offset: rune::Live<[f32; 2]>,
-    travel: f32,
     seq: u64,
 }
 
 impl FoldMask {
     fn snap_shut(&self) {
         self.progress.snap(1.0);
-        self.offset.snap([0.0, 0.0]);
     }
 }
 
 #[derive(Debug, Default)]
 pub(crate) struct FoldMaskStore {
-    entries: std::collections::HashMap<String, FoldMask>,
+    entries: FxHashMap<String, FoldMask>,
     next_seq: u64,
 }
 
@@ -201,19 +205,15 @@ impl FoldMaskStore {
         disclosures: &std::collections::HashMap<String, crate::disclosure::Disclosure>,
         key: &str,
         shut: bool,
-        travel: f32,
-    ) -> (rune::Live<f32>, rune::Live<[f32; 2]>) {
+    ) -> rune::Live<f32> {
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
         let entry = self.entries.entry(key.to_owned()).or_insert_with(|| FoldMask {
             progress: rune::Live::new(if shut { 1.0 } else { 0.0 }),
-            offset: rune::Live::new([0.0, if shut { 0.0 } else { travel }]),
-            travel,
             seq,
         });
-        entry.travel = travel;
         entry.seq = seq;
-        let out = (entry.progress.clone(), entry.offset.clone());
+        let out = entry.progress.clone();
         while self.entries.len() > FOLD_MASK_CAP {
             let victim = self
                 .entries
@@ -234,10 +234,8 @@ impl FoldMaskStore {
             let target = if shut { 1.0 } else { 0.0 };
             if animate {
                 entry.progress.set(target);
-                if shut { entry.offset.snap([0.0, 0.0]); } else { entry.offset.set([0.0, entry.travel]); }
             } else {
                 entry.progress.snap(target);
-                entry.offset.snap([0.0, if shut { 0.0 } else { entry.travel }]);
             }
             self.next_seq = seq;
         }
@@ -253,6 +251,62 @@ impl FoldMaskStore {
         });
     }
 
+    pub(crate) fn has_prunable_settled(
+        &self,
+        disclosures: &std::collections::HashMap<String, crate::disclosure::Disclosure>,
+        keep_owner: impl Fn(&str) -> bool,
+    ) -> bool {
+        let len = self.entries.len();
+        let cap = self.entries.capacity();
+        if (len == 0 && cap > 0) || cap > len.max(16).saturating_mul(2) {
+            return true;
+        }
+        self.entries.keys().any(|k| {
+            matches!(
+                disclosures.get(k.as_str()),
+                None | Some(crate::disclosure::Disclosure::Shut)
+            ) && !keep_owner(k)
+        })
+    }
+
+    pub(crate) fn prune_settled(
+        &mut self,
+        disclosures: &std::collections::HashMap<String, crate::disclosure::Disclosure>,
+        keep_owner: impl Fn(&str) -> bool,
+    ) -> bool {
+        let before = self.entries.len();
+        self.entries.retain(|k, entry| {
+            let active = !matches!(
+                disclosures.get(k.as_str()),
+                None | Some(crate::disclosure::Disclosure::Shut)
+            );
+            let keep = active || keep_owner(k);
+            if !keep {
+                entry.snap_shut();
+            }
+            keep
+        });
+        if self.entries.is_empty() {
+            if self.entries.capacity() > 0 {
+                self.entries.shrink_to_fit();
+            }
+        } else if self.entries.capacity() > self.entries.len().max(16).saturating_mul(2) {
+            let len = self.entries.len();
+            self.entries.shrink_to(len);
+        }
+        self.entries.len() != before
+    }
+
+    pub(crate) fn estimated_bytes(&self) -> usize {
+        let table = self
+            .entries
+            .capacity()
+            .saturating_mul(size_of::<String>() + size_of::<FoldMask>() + 1);
+        self.entries
+            .keys()
+            .fold(table, |acc, k| acc.saturating_add(k.capacity()))
+    }
+
     pub(crate) fn clear(&mut self) {
         for entry in self.entries.values() {
             entry.snap_shut();
@@ -266,7 +320,7 @@ pub const KEY_PREFIX: &str = "user-expanded:";
 
 /// The `expanded` key of an opened prompt, Desktop's disclosure key.
 pub fn key(id: &str) -> String {
-    format!("{KEY_PREFIX}{id}")
+    [KEY_PREFIX, id].concat()
 }
 
 /// The width a prompt's words wrap at in a timeline viewport `viewport` points wide: the row is
@@ -287,11 +341,6 @@ pub fn text_width(viewport: f32, quotes: bool) -> f32 {
 pub fn measure(text: &str, width: f32) -> (f32, f32) {
     rune::text::measure_with(text, &[], crate::style::bubble_font(true), Some(width.max(1.0)), rune::text::RichLayoutOptions::new().wrap_anywhere())
 }
-
-/// Cap on `fade_scrim` downward travel during expand springs: past a couple of viewports the
-/// scrim fades to 0 opacity long before reaching the bottom edge, so huge pastes never need full
-/// shaping on the UI thread.
-const MAX_SCRIM_TRAVEL: f32 = 1600.0;
 
 /// Single-pass plain-text fold check returning `(line_count, capped_height)` without shaping
 /// huge pastes (`hard > OVER` or visible ASCII exceeding the `OVER`-line bound).
@@ -374,52 +423,55 @@ pub fn lines(text: &str, width: f32) -> usize {
     lines_with(text, width, false)
 }
 
+/// `surface` fading in top to bottom on a smoothstep (`linear_gradient(PI, …)`).
+fn smooth_down(surface: Color) -> [(f32, Color); 9] {
+    std::array::from_fn(|i| {
+        let t = i as f32 / 8.0;
+        (t, surface.alpha(t * t * (3.0 - 2.0 * t)))
+    })
+}
+
 /// Bottom-anchored 40 pt smoothstep fade scrim tied to `mask` (`0.0` expanded, `1.0` collapsed)
-/// and `offset` (riding the expanding row edge downward) on the timeline disclosure fold spring
+/// riding the presented clip bottom on the disclosure fold spring
 /// (`instant` under Reduce Motion or `Instant` disclosures).
 fn fade_scrim<S: TimelineHost>(
     s: &S,
     mask: &rune::Live<f32>,
-    offset: &rune::Live<[f32; 2]>,
     surface: Color,
-    folded_h: f32,
 ) -> El {
-    let stops: [(f32, Color); 9] = std::array::from_fn(|i| {
-        let t = i as f32 / 8.0;
-        let a = t * t * (3.0 - 2.0 * t);
-        (t, surface.alpha(a))
-    });
     let scrim = el()
         .key("fold-fade")
         .inert()
         .a11y_hidden()
-        .pin(Some(0.0), Some((folded_h - FADE).max(0.0)), Some(0.0), None)
+        .pin(Some(0.0), None, Some(0.0), Some(0.0))
         .h(FADE)
         .origin(0.5, 1.0)
-        .linear_gradient(std::f32::consts::PI, stops);
+        .linear_gradient(std::f32::consts::PI, smooth_down(surface));
     if crate::disclosure::springing(s) {
         let spring = crate::disclosure::fold(s.knobs());
-        scrim
-            .live_offset(offset.smooth(spring))
-            .live_h_frac(mask.smooth(spring))
-            .live_opacity(mask.smooth(spring))
+        // Shrink the ramp, not its coverage at the cut. A partly transparent
+        // end stop leaves half a line visible against the moving button.
+        scrim.live_h_frac(mask.smooth(spring))
     } else {
-        scrim.live_offset(offset).live_h_frac(mask).live_opacity(mask)
+        scrim.live_h_frac(mask)
     }
 }
 
-/// A prompt's words, folded with the toggle under them when they run past [`OVER`] lines.
+/// A prompt's words and whether they have a toggle (past [`OVER`] lines).
 /// `quotes`: the bubble holds quote cards. `surface`: the bubble's composited opaque background.
 #[allow(clippy::too_many_arguments)]
-pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, fold: Fold, quotes: bool, surface: Color) -> Vec<El> {
+pub fn view<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, shown: &str, words: El, fold: Fold, quotes: bool, surface: Color, bottom_pad: f32) -> (El, bool) {
     if !s.fold_user_messages() {
-        return vec![words];
+        return (words, false);
     }
     let wrap_w = text_width(fold.viewport, quotes);
     let lh = crate::style::bubble_font(true).line_px().max(1.0);
-    let folded_h = SHOW as f32 * crate::style::bubble_font(p.dark).line_px();
-    let max_h = folded_h + MAX_SCRIM_TRAVEL;
-    let (count, full_h) = if crate::user_markdown::active_on(shown) {
+    // Split the toggle's 2 pt gap across the clip and band. The backing then
+    // covers their antialiased seam without painting over the last open line.
+    const OVERLAP: f32 = 1.0;
+    let folded_h = SHOW as f32 * crate::style::bubble_font(p.dark).line_px() + OVERLAP;
+    let max_h = (OVER + 1) as f32 * lh;
+    let (count, _) = if crate::user_markdown::active_on(shown) {
         let wrap_code = crate::user_markdown::has_code_block(shown) && s.wrap_code_blocks();
         let h = crate::user_markdown::visual_height_capped(shown, wrap_w, wrap_code, max_h);
         ((h / lh).round() as usize, h)
@@ -427,24 +479,97 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, id: &str, shown: &str, words: El, f
         plain_fold_check(shown, wrap_w, max_h)
     };
     if count <= OVER {
-        return vec![words];
+        return (words, false);
     }
     let fold_key = key(id);
     let open = s.expanded().contains(&fold_key);
-    let travel = (full_h - folded_h + 34.0).clamp(0.0, MAX_SCRIM_TRAVEL);
-    let (mask, offset) = s.expanded().fold_mask(&fold_key, !open, travel);
+    let shutting = !open && crate::disclosure::is_shutting(s, &fold_key);
+    let mask = s.expanded().fold_mask(&fold_key, !open);
+    // A newly sent prompt already travels as one surface. Its row grows from
+    // zero behind it; riding that height would pull Read more across line one.
+    let edge = |part: El| if open || shutting {
+        part.ride_bottom(0.0)
+    } else {
+        part.frame_motion(rune::Anim::INSTANT)
+    };
     let mut clip = col()
         .key("fold")
+        .pb(OVERLAP)
         .child(words)
-        .child(fade_scrim(s, &mask, &offset, surface, folded_h));
-    if !open {
+        .child(edge(fade_scrim(s, &mask, surface)));
+    if open || shutting {
+        // Clip the words at the same edge the toggle rides, including when
+        // layout has already switched back to eight lines during collapse.
+        clip = clip.stretch_bottom().clip_y();
+    }
+    if shutting {
+        clip = clip.h(folded_h);
+    } else if !open {
         clip = clip.max_h(folded_h).clip_soft(0.0);
     }
-    vec![clip, toggle::<S>(p, id, open, fold.past)]
+    // Keep the toggle band on the same moving edge as `fade_scrim` with a full-width opaque
+    // `surface` backing through the bubble's bottom padding (`message/message-content.tsx`).
+    let mut band = edge(col().key("fold-band"))
+        .w_full()
+        .pt(2.0 - OVERLAP)
+        .pb(bottom_pad)
+        .wheel_passes_below()
+        .child(backing(surface).key("fold-backing").pin(Some(0.0), Some(-OVERLAP), Some(0.0), Some(0.0)))
+        .child(toggle::<S>(p, id, open, fold.past));
+    if open || shutting {
+        let inset = crate::jump::prompt_clearance(s, session);
+        // One sticky transform: the skirt starts at the band's bottom even on the very
+        // first point of travel. Only the veil fades; the mask must stay opaque.
+        let skirt = backing(surface)
+            .key("fold-skirt")
+            .pin(Some(0.0), None, Some(0.0), Some(-inset))
+            .h(inset)
+            .stuck_reveal(0.001);
+        // The shrinking fold fade travels past the backing as soon as the band pins.
+        // Cover just the cut on that first point; let the wider veil ease in as before.
+        band = band.sticky_bottom(inset)
+            .child(veil(surface, VEIL, 0.0).key("fold-veil").stuck_reveal(SETTLE))
+            .child(veil(surface, 6.0, OVERLAP).key("fold-edge").stuck_reveal(1.0))
+            .child(skirt);
+    }
+    // Clip exactly at the toggle's natural bottom, before any separate quote cards.
+    // While shutting, the growth row clips at its presented height (the layout box
+    // is already eight lines tall and would cut off the riding band).
+    let body = col().child(clip).child(band);
+    (if shutting { body } else { body.clip_y() }, true)
+}
+
+/// A hit target behind the toggle, above covered links and inline quote buttons.
+/// A plain fill (or `hit` alone) passes primary presses through in Rune.
+fn backing(surface: Color) -> El {
+    el()
+        .fill(surface)
+        .on_press(rune::TxHandler::any(|tx| tx.live_only()))
+        .focusable(false)
+        .a11y_hidden()
+        .wheel_passes_below()
+}
+
+/// A soft edge over a pinned Show less, so words slide under it rather than cut off at it. Shows
+/// only while the band holds, gone again before it lands on the bubble's bottom.
+fn veil(surface: Color, height: f32, above: f32) -> El {
+    el()
+        .inert()
+        .a11y_hidden()
+        .pin(Some(0.0), Some(-height - above), Some(0.0), None)
+        .h(height)
+        .linear_gradient(std::f32::consts::PI, smooth_down(surface))
 }
 
 fn toggle<S: TimelineHost>(p: &Pal, id: &str, open: bool, past: bool) -> El {
-    let (id, label) = (id.to_owned(), if open { opencode_i18n::t!("ui.message.showLess") } else { opencode_i18n::t!("ui.message.readMore") });
+    let id = id.to_owned();
+    let more = opencode_i18n::t!("ui.message.readMore");
+    let less = opencode_i18n::t!("ui.message.showLess");
+    let label = if open { less } else { more };
+    // Keep the instant flip from packages/session-ui/src/components/message-part.css,
+    // but reserve both translations' advances so the chevron rotates in place.
+    let width = |s: &str| rune::text::measure(s, &[], UI_MED, None).0;
+    let label_w = width(more).max(width(less));
     row()
         .key("fold-toggle")
         .role("button")
@@ -452,29 +577,31 @@ fn toggle<S: TimelineHost>(p: &Pal, id: &str, open: bool, past: bool) -> El {
         .expanded(open)
         .self_start()
         .h(24.0)
-        .mt(2.0)
         .gap(2.0)
         .center_y()
         .radius(4.0)
         .cursor(rune::Cursor::Pointer)
+        .wheel_passes_below()
         .focus_default(p)
         .hover_group_focus()
         .hover_motion(rune::Anim::INSTANT, rune::Anim::INSTANT)
         // The label and the chevron flip in the press's frame.
         .instant_changes()
         .on_press(move |s: &mut S, tx: &mut Tx| flip(s, &id, past, tx))
-        .child(text(label).font(UI_MED).color(p.muted).group_color(p.text))
+        .child(text(label).font(UI_MED).min_w(label_w).color(p.muted).group_color(p.text))
         .child(icon(&ic::CHEVRON_DOWN, 16.0).color(p.icon_muted).icon_rotation(if open { std::f32::consts::PI } else { 0.0 }).motion(rune::Spring::NONE))
 }
 
 /// Opens or closes prompt `id`'s fold on the fold's spring (`Timeline disclosures`); what holds
-/// still is its top, or, closing one whose top is above the timeline, the toggle. The timeline's
+/// still is its top, or, closing one whose top is above the timeline, the toggle where it's drawn
+/// (pinned over the composer or not), so the folded prompt lands just above it. The timeline's
 /// follow state goes through `disclosure::anchor` (and `disclosure::anchor_grow` when opening at
 /// the pinned end so the prompt's first line stays put).
 pub fn flip<S: TimelineHost>(s: &mut S, id: &str, past: bool, tx: &mut Tx) {
     let k = key(id);
     let row = format!("u-{id}");
-    let header = if s.expanded().contains(&k) && past { format!("{row}/fold-toggle") } else { row.clone() };
+    // Rune matches a contiguous keyed suffix, skipping only unkeyed layout boxes.
+    let header = if s.expanded().contains(&k) && past { format!("{row}/bubble/fold-band/fold-toggle") } else { row.clone() };
     let opening = crate::disclosure::press_fold(s, tx, &k, &row, &header, 0.0);
     if opening {
         // Opening at the timeline's end holds the prompt's top too: its start stays where the

@@ -15,7 +15,7 @@ use pulldown_cmark::{Event, Parser, Tag};
 use rune::{Direction, El, Player, PlayerState, Tx, col, el, icon, text};
 
 use crate::media::{
-    ClipFace, ClipSlots, PLAY_ICON, failed_clip_button, inline_play_pill,
+    ClipFace, ClipKind, ClipSlots, PLAY_ICON, ReplyMediaLoad, failed_clip_button, inline_play_pill,
     parse::{format_reference_defs, has_visible_markdown, md_options, middle_truncate},
 };
 use crate::{TimelineHost, palette::Pal};
@@ -69,7 +69,7 @@ impl Clip {
         self.overlay.get().shown() || self.track.dragging() || crate::style::hover_none()
     }
 
-    fn presentation_changed(&self, tx: &mut Tx) -> bool {
+    fn presentation_changed(&self, animate_hide: bool, tx: &mut Tx) -> bool {
         let next = Presentation {
             face: ClipFace::of(&self.player), size: self.player.natural_size(), length: self.player.duration(),
             inspecting: self.track.dragging(), shown: self.shown(), compact: self.track.compact(&self.player),
@@ -77,12 +77,12 @@ impl Clip {
         };
         let last = self.reported.replace(Some(next));
         if last == Some(next) { return false; }
-        if last.is_some_and(|p| p.shown && !next.shown) { tx.animated(); } else { tx.instant(); }
+        if last.is_some_and(|p| p.shown && !next.shown) && animate_hide { tx.animated(); } else { tx.instant(); }
         true
     }
 
     fn refresh<S: TimelineHost>(&self, s: &mut S, tx: &mut Tx) {
-        if self.presentation_changed(tx) { s.media_store_mut().videos.slots.invalidate(); }
+        if self.presentation_changed(s.smooth_timeline() && !s.reduced_motion(), tx) { s.media_store_mut().videos.slots.invalidate(); }
         else { tx.live_only(); }
     }
 }
@@ -102,6 +102,10 @@ impl Clips {
         self.slots.pause_prefix(session, key_prefix, |c| &c.player);
     }
 
+    pub(crate) fn finish_loading(&self, key: &crate::media::ClipKey, token: u64, href: String, source: Option<String>) -> bool {
+        self.slots.finish_loading(key, token, href, source)
+    }
+
     /// Renders a click-to-load video tile fitted inside a media bento frame (`opencode#68464`).
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn view_in_gallery<S: TimelineHost>(
@@ -117,15 +121,21 @@ impl Clips {
         lookup: bool,
         size: (f32, f32),
     ) -> El {
-        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, Clip::new);
+        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, ClipKind::Video, Clip::new);
         let name = opencode_kit::path::basename(path);
         if let Some(clip) = resolved {
             return self.render_clip::<S>(p, index, path, name, clip).size(size.0, size.1);
         }
+        let loading = self.slots.is_loading(&key, path);
         let play = opencode_i18n::t!("rune.video.playInline");
         let shown_path = middle_truncate(display_path, 48);
         let click_path = path.to_owned();
         let click_folder = folder_hint.map(str::to_owned);
+        let badge = if loading {
+            rune_kit::Loader::new().size(16.0).color(p.text).build(&crate::palette::kit(p))
+        } else {
+            icon(&PLAY_ICON, 16.0).color(p.text)
+        };
         col()
             .key(format!("gallery-clip-play-{index}"))
             .size(size.0, size.1)
@@ -146,7 +156,7 @@ impl Clips {
                     .radius(18.0)
                     .fill(p.layer3)
                     .center()
-                    .child(icon(&PLAY_ICON, 16.0).color(p.text)),
+                    .child(badge),
             )
             .child(
                 text(name.to_owned())
@@ -164,14 +174,33 @@ impl Clips {
                     .truncate_fade(),
             )
             .on_press(move |s: &mut S, tx: &mut Tx| {
-                if let Some(verified) = s.load_reply_media(&key.0, &click_path, click_folder.as_deref(), lookup, tx) {
-                    s.media_store_mut().videos.slots.activate(key.clone(), click_path.clone(), verified);
-                    tx.instant();
+                let Some(token) = s.media_store_mut().videos.slots.begin_loading(key.clone(), click_path.clone()) else {
+                    tx.live_only();
+                    return;
+                };
+                match s.load_reply_media(ClipKind::Video, &key, token, &click_path, click_folder.as_deref(), lookup, tx) {
+                    ReplyMediaLoad::Ready(verified) => {
+                        s.media_store_mut().videos.slots.finish_loading(&key, token, click_path.clone(), Some(verified));
+                        tx.instant();
+                    }
+                    ReplyMediaLoad::Pending => tx.instant(),
+                    ReplyMediaLoad::Failed => {
+                        s.media_store_mut().videos.slots.finish_loading(&key, token, click_path.clone(), None);
+                        tx.instant();
+                    }
                 }
             })
     }
 
-    pub(crate) fn poll(&self, active: Option<&str>, tx: &mut Tx) -> bool {
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.slots.any_active(|c| {
+            c.player.is_playing()
+                || c.track.dragging()
+                || matches!(c.overlay.get(), Overlay::Loading | Overlay::Active { .. })
+        })
+    }
+
+    pub(crate) fn poll(&self, active: Option<&str>, animate_hide: bool, tx: &mut Tx) -> bool {
         self.slots.poll_slots(active, |c| &c.player, |is_active, c| {
             if is_active {
                 let now = tx.clock();
@@ -188,7 +217,7 @@ impl Clips {
                 // When tucked away the movie's own frame clock suffices.
                 if !paused && c.shown() { tx.wake_at(now + 1.0 / 60.0); }
             }
-            c.presentation_changed(tx)
+            c.presentation_changed(animate_hide, tx)
         })
     }
 
@@ -203,10 +232,11 @@ impl Clips {
 
     fn view<S: TimelineHost>(&self, s: &S, p: &Pal, session: &str, row_key: &str, embed: &Embed) -> El {
         let Embed { end: at, display_path, href, name } = embed;
-        let (key, resolved) = self.slots.resolve_player(s, session, row_key, *at, href, Clip::new);
+        let (key, resolved) = self.slots.resolve_player(s, session, row_key, *at, href, ClipKind::Video, Clip::new);
         if let Some(clip) = resolved {
             return self.render_clip::<S>(p, *at, href, name, clip);
         }
+        let loading = self.slots.is_loading(&key, href);
         let play = opencode_i18n::t!("rune.video.playInline");
         let shown_path = middle_truncate(display_path, 56);
         let click_href = href.clone();
@@ -220,11 +250,23 @@ impl Clips {
             &PLAY_ICON,
             play.to_owned(),
             shown_path,
+            loading,
         )
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            if let Some(verified) = s.load_reply_video(&key.0, &click_href, tx) {
-                s.media_store_mut().videos.slots.activate(key.clone(), click_href.clone(), verified);
-                tx.instant();
+            let Some(token) = s.media_store_mut().videos.slots.begin_loading(key.clone(), click_href.clone()) else {
+                tx.live_only();
+                return;
+            };
+            match s.load_reply_video(&key, token, &click_href, tx) {
+                ReplyMediaLoad::Ready(verified) => {
+                    s.media_store_mut().videos.slots.finish_loading(&key, token, click_href.clone(), Some(verified));
+                    if s.smooth_timeline() && !s.reduced_motion() { tx.animated(); } else { tx.instant(); }
+                }
+                ReplyMediaLoad::Pending => tx.instant(),
+                ReplyMediaLoad::Failed => {
+                    s.media_store_mut().videos.slots.finish_loading(&key, token, click_href.clone(), None);
+                    tx.instant();
+                }
             }
         })
     }

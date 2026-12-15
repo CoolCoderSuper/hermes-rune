@@ -24,7 +24,7 @@ pub struct Place {
 pub fn joins(a: &Message, b: &Message) -> bool {
     match (a, b) {
         (Message::User { text: x, .. }, Message::User { id, text: y }) => {
-            !x.trim().is_empty() && !y.trim().is_empty() && !super::attachments::any(id)
+            !x.is_blank() && !y.is_blank() && !super::attachments::any(id)
         }
         _ => false,
     }
@@ -33,6 +33,10 @@ pub fn joins(a: &Message, b: &Message) -> bool {
 /// Whether pending steer `b` joins the run of the prompt (or steer) with text `a` above it.
 pub fn prompts_join(a: &str, b: &InboxItem) -> bool {
     !a.trim().is_empty() && !b.text.trim().is_empty() && b.files.is_empty() && !super::attachments::any(&b.id)
+}
+
+pub(super) fn prompts_join_prose(a: &model::ProseText, b: &InboxItem) -> bool {
+    !a.is_blank() && !b.text.trim().is_empty() && b.files.is_empty() && !super::attachments::any(&b.id)
 }
 
 /// A read-only host's corner button for a user prompt: Copy message (`copied::glyph`), as
@@ -63,9 +67,6 @@ pub fn user_menu_button(p: &Pal, key: String, label: &str, open: bool) -> El {
     if open { b.fill(p.pressed) } else { b.hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT) }
 }
 
-/// The meta line under a prompt (`user-message-meta-wrap`): 12/18 at 440, tracking 0.05, faint
-/// (`message-part.css:329-338`).
-const PROMPT_META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
 
 fn capitalize_variant(variant: &str) -> Option<String> {
     (!variant.is_empty() && variant != "default").then(|| {
@@ -86,20 +87,28 @@ fn resolve_fold<S: TimelineHost>(s: &S, session: &str, fold: Fold, src: &str) ->
     Fold { viewport, past: fold.past }
 }
 
+/// The last steer shares one caption slot with the run's Pending label.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PromptPosition {
+    Delivered,
+    Pending,
+    PendingTail,
+}
+
 /// A prompt's bubble, as Desktop's `user-message` (`message-part.css:10-567`): 14/21 text on
 /// `layer-02`, 8 by 12 inside, 10 pt corners, at most `min(82%, 64ch)` wide. A run of prompts
 /// sits 4 apart with the trailing corners tightened where they meet (`above`, `below`).
 ///
 /// Message actions and timestamps occupy a separate row below the bubble.
 ///
-/// `pending` (`RowContent::Pending`) draws an undelivered steer on `layer-01`, while the shared
-/// `RowContent::PendingFooter` renders "Pending" below the run so it never rides the bubble's
-/// flight in from the composer.
+/// A pending steer draws on `layer-01`. The shared footer owns the final steer's status,
+/// so the caption never rides its bubble's flight in from the composer.
 ///
 /// `quotes` are the prompt's comment cards: inside the bubble under its words (`message-content.tsx:697-699`,
 /// `message-part.css:1931-1967`), or in its place when it has none.
 #[allow(clippy::too_many_arguments)]
-pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, place: Place, glow: f32, pending: bool, quotes: Option<El>) -> El {
+pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, body: &str, place: Place, glow: f32, position: PromptPosition, quotes: Option<El>) -> El {
+    let pending = position != PromptPosition::Delivered;
     let Place { above, below, top: over, fold } = place;
     let menu = s.user_menu(p, session, id, body, pending);
     let (top, end) = (if above { 4.0 } else { 10.0 }, if below { 4.0 } else { 10.0 });
@@ -109,7 +118,7 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         .max_w(crate::style::bubble_max())
         .shrink()
         .px(12.0)
-        .py(8.0)
+        .pt(8.0)
         .corners([10.0, top, end, 10.0])
         .fill(fill)
         .hover_group_focus()
@@ -214,17 +223,39 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
     } else {
         base_surface
     };
-    let words = crate::fold::view(s, p, id, fold_src, words, fold, quotes.is_some() && has_body, surface);
-    let face = match quotes {
-        Some(quotes) if inline => bubble.child(quotes),
-        Some(cards) if !has_body => cards.key("bubble"),
-        Some(cards) => bubble.w(342.0).pb(12.0).children(words).child(cards),
-        None => bubble.children(words),
+    let rtl = fold_src.lines().next().and_then(rune::Direction::of) == Some(rune::Direction::Rtl);
+    let match_pending = |e: El| {
+        if pending && !session.is_empty() && !rtl {
+            e.matched(format!("pending-words-{session}-{id}"))
+                .matched_crop()
+                .matched_motion(opencode_ui::roll::SLIDE)
+        } else {
+            e
+        }
     };
+    let quotes_below = quotes.is_some() && has_body;
+    let words = if has_body { match_pending(words) } else { words };
+    let (words, folded) = crate::fold::view(s, p, session, id, fold_src, words, fold, quotes_below, surface, if quotes_below { 0.0 } else { 8.0 });
+    // One presented edge for the surface, its corners and the riding footer.
+    // The final layout may be hundreds of points taller or shorter mid-fold.
+    let moving_fold = folded && s.expanded().get_prefixed(crate::fold::KEY_PREFIX, id).is_some();
+    let at_edge = |e: El| if moving_fold { e.ride_bottom(0.0) } else { e };
+    if moving_fold {
+        bubble = bubble.stretch_bottom().clip_y();
+    }
+    let face = match quotes {
+        Some(quotes) if inline => bubble.pb(8.0).child(match_pending(quotes)),
+        Some(cards) if !has_body => match_pending(cards.key("bubble")),
+        Some(cards) if folded => bubble.w(342.0).child(words).child(at_edge(col().w_full().pb(12.0).fill(surface).child(cards))),
+        Some(cards) => bubble.w(342.0).pb(12.0).child(words).child(cards),
+        None if folded => bubble.child(words),
+        None => bubble.pb(8.0).child(words),
+    };
+    // A right-click anywhere on the bubble opens the message menu.
     let face = crate::images::menu::on_message::<S>(face, session, id);
-    let status = s.user_status(p, id);
+    let status = if position == PromptPosition::PendingTail { None } else { s.user_status(p, id) };
     let timestamp = model::user_created(id).filter(|at| *at > 0).map(|at| {
-        text(sent_timestamp(at, s.now_minute_ms())).key("prompt-time").font(PROMPT_META)
+        text(sent_timestamp(at, s.now_minute_ms())).key("prompt-time").font(META)
             .color(p.faint).help(sent_time_tooltip(at, s.now_minute_ms()))
     });
     let prompt = col().shrink().max_w(crate::style::bubble_max())
@@ -238,8 +269,43 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
         .pt(over)
         .child(row().w_full().justify_end().child(row().w_frac(0.82).justify_end().child(prompt)));
     match status {
-        Some(status) => c.child(row().key("actions").w_full().h(20.0).mt(8.0).justify_end().child(status)),
+        Some(status) => {
+            let act = row().key("actions").w_full().h(20.0).mt(8.0).justify_end().child(status);
+            c.child(at_edge(act))
+        }
         None => c,
+    }
+}
+
+/// Keep the fade clear even without a Working lane. An expanded final prompt needs
+/// enough room to scroll its last line clear of Show less; a pending caption
+/// already supplies some of that space.
+pub(super) fn fade_floor<S: TimelineHost>(s: &S, session: &str, specs: &super::Projection, lane: f32) -> f32 {
+    let floor = crate::jump::fade(s, crate::jump::lane(true).max(lane));
+    let mut tail = (0..specs.len()).rev().filter_map(|i| specs.get(i));
+    let Some(last) = tail.next() else { return floor };
+    let (row, extra) = if matches!(last.content, super::RowContent::PendingFooter) {
+        (tail.next(), PENDING_H)
+    } else {
+        (Some(last), 0.0)
+    };
+    let Some(id) = row.and_then(|r| r.key.strip_prefix("u-")) else { return floor };
+    if s.fold_user_messages() && s.expanded().get_prefixed(crate::fold::KEY_PREFIX, id).is_some() {
+        floor.max(crate::jump::prompt_clearance(s, session) - extra)
+    } else {
+        floor
+    }
+}
+
+const PENDING_H: f32 = 24.0;
+
+/// Use the projected tail, which excludes delivered echoes and includes file-only steers.
+pub(super) fn pending_tail(proj: &super::Projection) -> Option<&str> {
+    let mut tail = (0..proj.len()).rev().filter_map(|i| proj.get(i));
+    if !matches!(tail.next()?.content, super::RowContent::PendingFooter) { return None; }
+    match &tail.next()?.content {
+        super::RowContent::Pending { id, .. } | super::RowContent::UserImages { id, .. } => Some(id),
+        _ => None,
     }
 }
 
@@ -248,9 +314,14 @@ pub fn user_bubble<S: TimelineHost>(s: &S, p: &Pal, session: &str, id: &str, bod
 /// (rather than `Fades::pending_gate`) so the first steer fades `"Pending"` in as its rising
 /// bubble clears the footer band, subsequent steers glide the already-mounted label smoothly down
 /// at full opacity without blinking out, and delivery unmount fades it smoothly out.
-pub fn pending_footer_row<S: TimelineHost>(_s: &S, p: &Pal) -> El {
-    let label = text(opencode_i18n::t!("ui.message.pending")).key("pending").font(PROMPT_META).color(p.faint);
-    row().key("pending-footer").w_full().pt(6.0).h(24.0).justify_end().child(label)
+pub fn pending_footer_row<S: TimelineHost>(s: &S, p: &Pal, id: Option<&str>) -> El {
+    // The row owns the entry and exit. Changes inside the slot share a baseline
+    // and never leave two different captions fading over each other.
+    let label = id.and_then(|id| s.user_status(p, id)).unwrap_or_else(|| {
+        text(opencode_i18n::t!("ui.message.pending")).key("pending").font(opencode_ui::style::UI_SMALL).color(p.faint)
+    });
+    row().key("pending-footer").w_full().pt(4.0).h(PENDING_H).justify_end().center_y()
+        .instant_changes().child(label)
 }
 
 /// Whether `s` contains any right-to-left script character or bidi override/isolate mark
@@ -282,28 +353,22 @@ pub const REPLY_HOVER: &str = "reply-hover";
 pub(super) const META: TextStyle = TextStyle::new(12.0, 440.0).lh(18.0).tracking(0.05);
 
 fn is_non_empty_text(p: &Part) -> bool {
-    matches!(p, Part::Text { text } if !text.trim().is_empty())
+    matches!(p, Part::Text { text } if !text.is_blank())
 }
 
 fn no_assistant_text_in(messages: &[Message]) -> bool {
     !messages.iter().any(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(is_non_empty_text)))
 }
 
-/// The last non-empty assistant `(message, part)` in `t`, computed once per timeline build so
-/// `footer_text` checks on mounted rows stay `O(1)` instead of scanning `t.messages[message + 1..]`.
+/// The last non-empty assistant `(message, part)` in `t` (`O(1)` via `Transcript`'s index).
 pub(super) fn last_text_part(t: &Transcript) -> Option<(usize, usize)> {
-    t.messages.iter().enumerate().rev().find_map(|(mi, m)| match m {
-        Message::Assistant(a) => a.parts.iter().rposition(is_non_empty_text).map(|pi| (mi, pi)),
-        _ => None,
-    })
+    t.last_text_part()
 }
 
 /// Whether part `part` of message `message` is the reply text the turn's footer copies: the
-/// last text of the last reply with any (`copyContentID`).
+/// last text of the last reply with any (`copyContentID`, `O(1)` via `Transcript::last_text_part`).
 pub fn footer_text(t: &Transcript, message: usize, part: usize) -> bool {
-    let Some(Message::Assistant(a)) = t.messages.get(message) else { return false };
-    a.parts.iter().rposition(is_non_empty_text) == Some(part)
-        && no_assistant_text_in(&t.messages[message + 1..])
+    t.last_text_part() == Some((message, part))
 }
 
 /// Whether part `part` of message `message` ends a turn a later prompt follows: the last text of
@@ -314,8 +379,8 @@ pub fn turn_footer_text(t: &Transcript, message: usize, part: usize) -> bool {
     if a.parts.iter().rposition(is_non_empty_text) != Some(part) {
         return false;
     }
-    let Some(next) = t.messages[message + 1..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })) else { return false };
-    no_assistant_text_in(&t.messages[message + 1..message + 1 + next])
+    let Some(next) = t.next_turn_boundary_from(message + 1) else { return false };
+    no_assistant_text_in(&t.messages[message + 1..next])
 }
 
 /// Allocation-free predicate matching [`reply_hover`] for `RowContent::TurnText` memo keys.
@@ -340,20 +405,9 @@ pub fn settled_hover(id: &str) -> String {
 /// timeline build by walking backwards from the last non-live message, so each row check is `O(1)`
 /// even in a 10,000-message session.
 pub fn latest_copy_message<S: TimelineHost>(s: &S, t: &Transcript) -> Option<usize> {
-    let visible = &t.messages[..t.visible_len(s.session_revert(&t.session))];
-    let busy = s.run_state(&t.session).is_running();
-    let live = if busy {
-        visible.iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. })).unwrap_or(0)
-    } else {
-        visible.len()
-    };
-    visible.get(..live)?.iter().rposition(|m| matches!(m, Message::Assistant(a) if a.parts.iter().any(is_non_empty_text)))
+    t.latest_copy_message(s.session_revert(&t.session), s.run_state(&t.session).is_running())
 }
 
-/// The footer's items after Copy (`text-part-meta`): the model's name (and a variant other
-/// than default, with no separator), then how long the turn took, from its prompt to its last
-/// finished step (`SessionTurn.duration`), as "1s" or "1m 5s", then its tokens per second
-/// once every step has streamed (`SessionTurn.tokensPerSecond`), as "42.0 tok/s".
 /// Relative age without falling back to a date (`relativeAge`, `relative-time.ts:29-45`, `opencode#67995`).
 fn relative_age(at_ms: i64, now_ms: i64) -> String {
     use opencode_i18n::date::{Unit, relative};
@@ -405,7 +459,7 @@ pub(super) fn cache_bytes() -> usize {
     })
 }
 
-/// Sent-time tooltip on response duration (`SentTimeTooltip`, `message-content.tsx:130-163`, `opencode#67995`).
+/// Sent-time tooltip on message timestamps (`SentTimeTooltip`, `message-content.tsx:130-163`, `opencode#67995`).
 /// Caches formatted absolute timestamps per `(at_minute, now_minute, locale)` so repeated row/tail
 /// builds within a minute skip `rune::LocalTime::at` (`localtime_r` / `tzsetwall_basic` on macOS)
 /// while still picking up OS timezone changes at the next minute boundary.
@@ -463,20 +517,20 @@ fn turn_footer_facts(t: &Transcript, message: usize) -> TurnFooterFacts<'_> {
         })
         .flatten()
         .filter(|m| !m.id.is_empty() || !m.provider.is_empty());
-    let prompt = t.messages[..message].iter().rposition(|m| matches!(m, Message::User { .. } | Message::Note { .. }));
+    let prompt = t.prev_turn_boundary_before(message);
     let from = prompt.map_or(0, |i| i + 1);
     // The turn runs to the next prompt: its own last step's end, not the session's.
-    let end = t.messages[message..].iter().position(|m| matches!(m, Message::User { .. } | Message::Note { .. })).map_or(t.messages.len(), |n| message + n);
+    let end = t.next_turn_boundary_from(message).unwrap_or(t.messages.len());
     let done = t.messages[from..end].iter().rev().find_map(|m| match m {
         Message::Assistant(a) => a.completed.get().filter(|at| *at > 0),
         _ => None,
     });
     let last = t.messages[message..end].iter().rposition(|m| matches!(m, Message::Assistant(_))).map_or(message, |n| message + n);
-    let tps = model::turn::tokens_per_second(&t.messages, last);
+    let tps = t.tokens_per_second(last);
     TurnFooterFacts { narrow, model, timestamp: done, tps }
 }
 
-/// Lightweight memo stamp for [`reply_meta`]: avoids formatting duration, tokens/sec, and
+/// Lightweight memo stamp for [`reply_meta`]: avoids formatting timestamps, tokens/sec, and
 /// sent-time tooltip strings into a temporary `Vec` on every settled footer's memo hit.
 pub(super) fn reply_meta_stamp<S: TimelineHost>(s: &S, t: &Transcript, message: usize) -> u64 {
     use std::hash::{DefaultHasher, Hash, Hasher};
@@ -519,59 +573,30 @@ pub(crate) fn sources_of<S: TimelineHost>(s: &S, t: &Transcript, index: usize) -
     (s.knobs().get(&crate::knobs::SOURCES_ENABLED) > 0.5).then(|| crate::sources_chip::of(t, index)).flatten()
 }
 
-/// A reply's last words, which its footer sits under.
-pub(crate) fn last_reply_text(message: &Message) -> Option<&str> {
+fn last_reply_part(message: &Message) -> Option<(usize, &model::ProseText)> {
     let Message::Assistant(a) = message else { return None };
-    a.parts.iter().rev().find_map(|part| match part {
-        Part::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
+    a.parts.iter().enumerate().rev().find_map(|(i, part)| match part {
+        Part::Text { text } if !text.is_blank() => Some((i, text)),
         _ => None,
     })
 }
 
-/// How far under a reply's `last_text` its footer row sits, Copy's or the Sources chip's
-/// leading it (`sources`, 16 under): as much lower as the prose trimmed its bottom half-leading
-/// (`RowSpec::text_row`), and past a closing code block's 24, which the gap collapses into.
-pub(crate) fn footer_top(last_text: Option<&str>, sources: bool) -> f32 {
-    use crate::working::COPY_AT;
-    let gap = if sources { 16.0 } else { COPY_AT.1 };
-    let Some(t) = last_text else { return gap };
-    let code = ends_with_code(t);
-    let trim = if code { 0.0 } else { super::rhythm::prose_bottom_trim(t).round() };
-    gap.max(if code { COPY_AT.1 + 16.0 } else { 0.0 }) + trim
+pub(crate) fn last_reply_text(message: &Message) -> Option<&model::ProseText> {
+    last_reply_part(message).map(|(_, text)| text)
 }
 
-/// Whether a Markdown reply ends with a fenced code block (`pre` inside `[data-component="markdown-code"]`
-/// keeps its `margin-bottom: 24px`, collapsing with `[data-slot="text-part-copy-wrapper"]`'s `margin-top: 8px`
-/// to `24px`, i.e. 16 pt below `COPY_AT.1`, `markdown.css:486-488`).
-pub(super) fn ends_with_code(src: &str) -> bool {
-    if !src.contains("```") && !src.contains("~~~") {
-        return false;
-    }
-    let mut fence: Option<(u8, usize)> = None;
-    let mut last_code = false;
-    for line in src.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let bytes = trimmed.as_bytes();
-        let mark = bytes[0];
-        let run = bytes.iter().take_while(|&&b| b == mark).count();
-        if let Some((open, len)) = fence {
-            if mark == open && run >= len && bytes[run..].iter().all(|b| b.is_ascii_whitespace()) {
-                fence = None;
-                last_code = true;
-            }
-            continue;
-        }
-        if (mark == b'`' || mark == b'~') && run >= 3 && (mark == b'~' || !bytes[run..].contains(&b'`')) {
-            fence = Some((mark, run));
-            last_code = true;
-        } else {
-            last_code = false;
-        }
-    }
-    last_code && fence.is_none()
+/// The footer follows the received reply, even while Drip shows a shorter prefix.
+/// A closed code block's 24 px margin collapses with Copy's 8 (markdown.css:486-488).
+pub(super) fn footer_top(t: &Transcript, reply: Option<usize>, sources: bool) -> f32 {
+    use crate::working::COPY_AT;
+    let gap = if sources { 16.0 } else { COPY_AT.1 };
+    let Some(mi) = reply else { return gap };
+    let Some((pi, text)) = last_reply_part(&t.messages[mi]) else { return gap };
+    let epoch = t.text_append_proof(mi, pi).map(|p| p.epoch.get());
+    text.with_str(|body| {
+        let facts = super::row_height::reply_facts(body, epoch);
+        if facts.code { gap.max(COPY_AT.1 + 16.0) } else { gap + facts.trim.round() }
+    })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -624,17 +649,17 @@ fn table_bleed_style<S: TimelineHost>(s: &S, p: &Pal, body: &str, allow_bleed: b
 /// words arrive.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn markdown_view_find_in<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>) -> El {
-    markdown_view_inner(s, p, session, row_key, src, fade, streaming, message, prompt, false, None, &[], None).0
+    markdown_view_inner(s, p, session, row_key, src, fade, streaming, message, prompt, None, None, &[], None).0
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(super) fn markdown_view_top<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>, scan: Option<super::row_height::TextScan>, media_skip: &[String], stream_key: Option<rune_kit::markdown::StreamSourceKey>) -> (El, f32, f32) {
-    markdown_view_inner(s, p, session, row_key, src, fade, streaming, message, prompt, true, scan, media_skip, stream_key)
+pub(super) fn markdown_view_top<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, part: (&str, usize), prompt: Option<rune::Direction>, scan: Option<super::row_height::TextScan>, media_skip: &[String], stream_key: Option<rune_kit::markdown::StreamSourceKey>) -> (El, f32, f32) {
+    markdown_view_inner(s, p, session, row_key, src, fade, streaming, Some(part.0), prompt, Some(part.1), scan, media_skip, stream_key)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>, allow_bleed: bool, scan: Option<super::row_height::TextScan>, media_skip: &[String], stream_key: Option<rune_kit::markdown::StreamSourceKey>) -> (El, f32, f32) {
-    use super::row_height::{FLAG_IMG, FLAG_LINK, FLAG_PIPE, FLAG_SES, FLAG_SES_RAW, FLAG_TICK, FLAG_VIDEO};
+fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, message: Option<&str>, prompt: Option<rune::Direction>, text_part: Option<usize>, scan: Option<super::row_height::TextScan>, media_skip: &[String], stream_key: Option<rune_kit::markdown::StreamSourceKey>) -> (El, f32, f32) {
+    use super::row_height::{FLAG_SES, FLAG_TICK, FLAG_VIDEO};
     // Session ids read as chips, except while Find marks the text as written.
     let hits = s.find_row_hits(row_key);
     let chips = if hits.is_none() && scan.is_none_or(|sc| sc.has(FLAG_SES)) { crate::session_chips::chips(s, src) } else { None };
@@ -646,24 +671,39 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
     let col_w = crate::style::content_w().max(0.0);
     let msg_rc: Option<std::rc::Rc<str>> = message.map(std::rc::Rc::from);
     let make_media = || Some(crate::images::markdown::MdMedia { message: msg_rc.clone(), scope: Some(std::rc::Rc::from(row_key)), ..crate::images::md_media(s, session) });
-    let hints = scan.map(|sc| crate::style::MarkdownHints {
-        has_pipe: sc.has(FLAG_PIPE),
-        has_img: sc.has(FLAG_IMG),
-        has_link: sc.has(FLAG_LINK),
-        has_ses_raw: sc.has(FLAG_SES_RAW),
-    });
+    let hints = scan.map(super::row_height::TextScan::markdown_hints);
+    let animate = crate::style::streaming_motion(s);
     // A reply with a ```ui outline in it draws it as parts (`genui`); any other takes this path.
     let render = |body: &str, section_hits, highlights| -> (El, f32, f32) {
+        let whole_fade = || {
+            if streaming && let Some((id, part)) = message.zip(text_part) {
+                s.line_hold().document_fade(session, id, part, false, fade)
+            } else { fade }
+        };
         if scan.is_none_or(|sc| super::row_build::scan_may_have_ui(sc, streaming, body))
-            && let Some(view) = crate::genui::reply(s, p, session, row_key, body, fade, streaming, section_hits, &tips, links.clone())
+            && let Some(view) = crate::genui::reply(s, p, session, row_key, body, whole_fade, streaming, section_hits, &tips, links.clone())
         {
             return (view, col_w, 0.0);
         }
-        let (style, bool_code_ov, row_max_w, row_pl) = table_bleed_style(s, p, body, allow_bleed, scan);
+        let (style, bool_code_ov, row_max_w, row_pl) = table_bleed_style(s, p, body, text_part.is_some(), scan);
+        if streaming && section_hits.is_none()
+            && let Some(split_el) = super::stream_prefix::try_render_split(
+                s, p, session, row_key, body, fade, animate, message, prompt, scan, &tips, stream_key,
+                &style, bool_code_ov, row_max_w, row_pl, msg_rc.as_ref(), &make_media,
+            )
+        {
+            if let Some((id, part)) = message.zip(text_part) {
+                s.line_hold().document_fade(session, id, part, true, fade);
+            }
+            return (split_el, row_max_w, row_pl);
+        }
+        // A split reply can become one document when a later delimiter changes
+        // how its prefix parses. Its remounted paragraphs are already on screen.
+        let fade = whole_fade();
         let wrap = crate::style::CodeWrap::of(s, row_key)
             .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
         let el = crate::style::markdown_styled_wrap_scanned::<S, _>(
-            p, body, fade, streaming, style, highlights, crate::copied::current(s),
+            p, body, fade, streaming, animate, style, highlights, crate::copied::current(s),
             msg_rc.clone(), make_media, &tips, prompt, links.clone(), wrap, hints, stream_key,
         );
         (el, row_max_w, row_pl)
@@ -677,15 +717,16 @@ fn markdown_view_inner<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: 
         let owned;
         let segment = if suffix.is_empty() { &src[range.clone()] } else { owned = format!("{}{suffix}", &src[range.clone()]); owned.as_str() };
         let seg_scope = format!("{row_key}-{tag}-{}", range.start);
-        if let Some(view) = crate::genui::reply(s, p, session, &seg_scope, segment, fade, streaming, hits.map(|_| (ranges.as_slice(), active)), &tips, links.clone()) {
+        if let Some(view) = crate::genui::reply(s, p, session, &seg_scope, segment, || fade, streaming, hits.map(|_| (ranges.as_slice(), active)), &tips, links.clone()) {
             return view;
         }
         let (width, bool_code_ov) = super::group_hash::markdown_width(s, segment);
         let wrap = crate::style::CodeWrap::of(s, &seg_scope)
             .with_overflow_frame(bool_code_ov.then(|| crate::genui::column_frame_key(s)).flatten());
-        crate::style::markdown_styled_wrap::<S, _>(
-            p, segment, fade, streaming, markdown_style(p, p.text, width), highlights,
-            crate::copied::current(s), media.get_or_init(&make_media).clone(), &tips, prompt, links.clone(), wrap,
+        crate::style::markdown_styled_wrap_scanned::<S, _>(
+            p, segment, fade, streaming, animate, markdown_style(p, p.text, width), highlights,
+            crate::copied::current(s), msg_rc.clone(), || media.get_or_init(&make_media).clone(),
+            &tips, prompt, links.clone(), wrap, None, None,
         )
     };
     let blocks = s.reply_blocks(row_key, src, &|range| render_seg('b', range, ""));

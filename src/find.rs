@@ -64,6 +64,8 @@ impl Find {
         for message in talk.messages.iter() {
             match message {
                 Message::User { id, text } => {
+                    let body = text.as_cow();
+                    let text = body.as_ref();
                     let ranges = if session_view::user_markdown::active_on(text) {
                         Rendered::new_with(text, session_view::user_markdown::DIALECT).find(
                             text,
@@ -86,7 +88,7 @@ impl Find {
                     for (n, text) in texts.enumerate() {
                         self.add(
                             format!("t-{}-{n}", reply.id),
-                            markdown::find(text, &query, Case::Folded(fold)),
+                            markdown::find(&text.as_cow(), &query, Case::Folded(fold)),
                         );
                     }
                 }

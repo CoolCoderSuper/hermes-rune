@@ -124,6 +124,21 @@ impl<K, V> Default for ParsedLru<K, V> {
     }
 }
 
+impl<K, V> ParsedLru<K, V> {
+    fn is_empty(&self) -> bool {
+        self.entries.is_empty() && self.entries.capacity() == 0
+    }
+
+    fn clear_and_shrink(&mut self) -> bool {
+        if self.is_empty() {
+            return false;
+        }
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+        true
+    }
+}
+
 impl<K: Copy + Eq, V> ParsedLru<K, V> {
     fn contains(&self, key: K) -> bool {
         self.entries.iter().any(|e| e.key == key)
@@ -259,23 +274,42 @@ impl PickerCatalog {
         self.cache.active_providers = 0;
     }
 
+    /// Whether this catalog retains any inactive per-server LRU entries or spare capacity.
+    pub fn has_inactive_lru(&self) -> bool {
+        !self.cache.providers.is_empty()
+            || !self.cache.config.is_empty()
+            || !self.cache.models.is_empty()
+            || !self.cache.agents.is_empty()
+    }
+
+    /// Clears inactive per-server parsed picker LRU slots and shrinks their backing vectors,
+    /// leaving the active `providers`/`configured`/`models`/`agents` `Arc` views untouched.
+    pub fn clear_inactive_lru(&mut self) -> bool {
+        let mut cleared = false;
+        cleared |= self.cache.providers.clear_and_shrink();
+        cleared |= self.cache.config.clear_and_shrink();
+        cleared |= self.cache.models.clear_and_shrink();
+        cleared |= self.cache.agents.clear_and_shrink();
+        cleared
+    }
+
     /// Approximate heap bytes owned by this server's active picker catalog and cached LRU slices,
     /// deduplicating shared `Arc` slices (and interned `group`/`variants` handles) across servers
     /// via `seen_ptrs`.
     pub fn estimated_bytes(&self, seen_ptrs: &mut HashSet<usize>) -> usize {
         let mut total = self.configured.as_ref().map_or(0, model_ref_bytes);
         for arc in std::iter::once(&self.providers.0).chain(self.cache.providers.entries.iter().map(|e| &e.value)) {
-            if seen_ptrs.insert(Arc::as_ptr(arc) as usize) {
+            if seen_ptrs.insert(Arc::as_ptr(arc).addr()) {
                 total = total.saturating_add(providers_bytes(arc));
             }
         }
         for arc in std::iter::once(&self.models.0).chain(self.cache.models.entries.iter().map(|e| &e.value)) {
-            if seen_ptrs.insert(Arc::as_ptr(arc) as usize) {
+            if seen_ptrs.insert(Arc::as_ptr(arc).addr()) {
                 total = total.saturating_add(arc.heap_bytes(seen_ptrs));
             }
         }
         for arc in std::iter::once(&self.agents.0).chain(self.cache.agents.entries.iter().map(|e| &e.value)) {
-            if seen_ptrs.insert(Arc::as_ptr(arc) as usize) {
+            if seen_ptrs.insert(Arc::as_ptr(arc).addr()) {
                 total = total.saturating_add(agents_bytes(arc));
             }
         }
@@ -426,6 +460,7 @@ impl Pickers {
             cat.cache.models.insert((prev_cid, prev_p_cid), shared);
         }
         cat.set_models_arc(next);
+        cat.models_loaded = true;
         cat.cache.active_models = content_id;
         cat.cache.active_models_providers = next_p_cid;
     }

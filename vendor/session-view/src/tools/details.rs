@@ -4,26 +4,23 @@
 //! per-zone scrolling, top-right hover-reveal copy icon with soft backdrop, and passive
 //! triple-click-to-copy). Escape or a click outside closes it.
 
-use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use opencode_kit::model::{Message, Part, ToolStatus};
-use rune::{
-    Color, Cx, Direction, El, GrowthSpec, Key, KeyEvent, Shadow, Span, Spring, TextStyle, Tx, col,
-    el, icon, row, text,
-};
+use rune::{Color, Cx, Direction, El, Key, KeyEvent, Shadow, Spring, TextStyle, Tx, col, el, icon, row, text};
 
 use super::Call;
-use super::diff::{Side, expand_tabs, syntax};
 use super::log::Excerpt;
 use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::palette::{Elevate as _, Pal};
 use crate::scroller::{Bar, GUTTER as BAR_GUTTER, border_width, native_bar, scroller};
-use crate::style::{
-    CODE, HOVER_FADE, INSTANT, UI, UI_MED, activity_ring_sized, align_baseline, hover_none,
-    readable,
-};
+use crate::style::{CODE, HOVER_FADE, INSTANT, activity_ring_sized, hover_none};
+
+mod lines;
+
+use lines::{LineLayout, build_lines, build_oversized_preview, oversized_banner};
 
 const RADIUS: f32 = 10.0;
 const HEADER_H: f32 = 38.0;
@@ -37,8 +34,6 @@ const CODE_PR: f32 = 38.0;
 const MAX_JSON_FORMAT_BYTES: usize = 256 * 1024;
 const MAX_SYNTAX_BYTES: usize = 64 * 1024;
 const MAX_SHAPED_LINE_BYTES: usize = 4096;
-const VIRTUAL_LINES: usize = 120;
-
 const TITLE_FONT: TextStyle = TextStyle::new(13.5, 530.0).lh(18.0).tracking(-0.08);
 const STATUS_FONT: TextStyle = TextStyle::new(12.0, 530.0).lh(16.0);
 const CODE_FONT: TextStyle = CODE.lh(LINE_H);
@@ -53,9 +48,17 @@ pub fn key(session: &str, id: &str) -> String {
 pub fn is_open<S: TimelineHost>(s: &S) -> bool {
     let Some(session) = s.active_session_id() else { return false };
     let prefix = format!("execute-details:{session}:");
+    let source = s.transcript_source_id();
+    let version = s.transcript_version(session).filter(|_| source != 0);
     s.expanded().iter().any(|k| {
-        k.strip_prefix(&prefix)
-            .is_some_and(|id| s.with_transcript(session, |t| has_call(t, id)).unwrap_or(false))
+        k.strip_prefix(&prefix).is_some_and(|id| {
+            if let Some(ver) = version
+                && let Some(cached) = cached_has_call(source, session, ver, id)
+            {
+                return cached;
+            }
+            s.with_transcript(session, |t| has_call(t, id)).unwrap_or(false)
+        })
     })
 }
 
@@ -66,7 +69,8 @@ pub fn on_key<S: TimelineHost>(s: &mut S, ev: &KeyEvent, _tx: &mut Tx) -> bool {
     }
     let open = is_open(s);
     if s.expanded().iter().any(|k| k.starts_with("execute-details:")) {
-        s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
+        let sid = s.active_session_id().map(str::to_owned);
+        s.expanded_mut().retain_for(sid.as_deref(), |k| !k.starts_with("execute-details:"));
     }
     open
 }
@@ -78,6 +82,156 @@ struct Details {
     output: String,
     error: Option<String>,
     status: ToolStatus,
+}
+
+#[derive(PartialEq, Eq)]
+struct DetailsCacheKey {
+    source: u64,
+    session: String,
+    transcript_version: u64,
+    call_id: String,
+}
+
+enum SecondLayout {
+    Normal { vis_rows: usize },
+    Oversized { first: String, last: String, bytes: usize, vis_rows: usize },
+}
+
+/// Cached per-`(source, session, transcript_version, call_id)` extraction of `find`,
+/// pretty-printed JSON output, and `line_counts` so an open details overlay never rescans
+/// `t.messages` or decompresses `ColdStr` payloads on every frame.
+struct PreparedDetails {
+    details: Details,
+    formatted_out: String,
+    json_bytes: Option<usize>,
+    code_phys: usize,
+    code_vis: usize,
+    second_phys: usize,
+    second_layout: Option<SecondLayout>,
+}
+
+impl PreparedDetails {
+    fn build(details: Details) -> Self {
+        let (formatted_out, json_bytes) = if details.error.is_none()
+            && !details.output.is_empty()
+            && details.output.len() <= MAX_JSON_FORMAT_BYTES
+        {
+            format_execute_output(&details.output)
+        } else {
+            (String::new(), None)
+        };
+        let shown_out = if formatted_out.is_empty() {
+            details.output.as_str()
+        } else {
+            formatted_out.as_str()
+        };
+        let (code_phys, code_vis) = line_counts(&details.code);
+        let (second_phys, second_layout) = match &details.error {
+            Some(e) => {
+                let (phys, vis) = line_counts(e);
+                (phys, Some(SecondLayout::Normal { vis_rows: vis }))
+            }
+            None if !shown_out.is_empty() => match Excerpt::new(shown_out) {
+                Excerpt::Whole(t) => {
+                    let (phys, vis) = line_counts(t);
+                    (phys, Some(SecondLayout::Normal { vis_rows: vis }))
+                }
+                Excerpt::Ends { first, last, bytes } => {
+                    let (_, vis_first) = line_counts(first);
+                    let (_, vis_last) = line_counts(last);
+                    (
+                        1,
+                        Some(SecondLayout::Oversized {
+                            first: first.to_owned(),
+                            last: last.to_owned(),
+                            bytes,
+                            vis_rows: vis_first + 1 + vis_last,
+                        }),
+                    )
+                }
+            },
+            None => (0, None),
+        };
+        Self { details, formatted_out, json_bytes, code_phys, code_vis, second_phys, second_layout }
+    }
+
+    fn shown_out(&self) -> &str {
+        if self.formatted_out.is_empty() { self.details.output.as_str() } else { self.formatted_out.as_str() }
+    }
+}
+
+struct DetailsCacheEntry {
+    key: DetailsCacheKey,
+    prepared: Option<Rc<PreparedDetails>>,
+}
+
+thread_local! {
+    static DETAILS_CACHE: RefCell<Option<DetailsCacheEntry>> = const { RefCell::new(None) };
+    static DETAILS_REST_HOOK: Cell<bool> = const { Cell::new(false) };
+}
+
+fn clear_details_cache() {
+    let _ = DETAILS_CACHE.try_with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = None;
+        }
+    });
+}
+
+fn ensure_details_rest_hook() {
+    DETAILS_REST_HOOK.with(|done| {
+        if !done.get() {
+            done.set(true);
+            rune::register_thread_rest_hook(clear_details_cache);
+        }
+    });
+}
+
+fn cached_has_call(source: u64, session: &str, transcript_version: u64, id: &str) -> Option<bool> {
+    DETAILS_CACHE.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else { return None };
+        let entry = slot.as_ref()?;
+        let matches = entry.key.source == source
+            && entry.key.transcript_version == transcript_version
+            && entry.key.session == session
+            && entry.key.call_id == id;
+        matches.then(|| entry.prepared.is_some())
+    })
+}
+
+fn resolve_prepared<S: TimelineHost>(s: &S, session: &str, id: &str) -> Option<Rc<PreparedDetails>> {
+    ensure_details_rest_hook();
+    let source = s.transcript_source_id();
+    let Some(transcript_version) = s.transcript_version(session).filter(|_| source != 0) else {
+        return s.with_transcript(session, |t| find(t, id)).flatten().map(|d| Rc::new(PreparedDetails::build(d)));
+    };
+    let hit = DETAILS_CACHE.with(|cell| {
+        let Ok(slot) = cell.try_borrow() else { return None };
+        let entry = slot.as_ref()?;
+        let matches = entry.key.source == source
+            && entry.key.transcript_version == transcript_version
+            && entry.key.session == session
+            && entry.key.call_id == id;
+        matches.then(|| entry.prepared.clone())
+    });
+    if let Some(cached) = hit {
+        return cached;
+    }
+    let prepared = s.with_transcript(session, |t| find(t, id)).flatten().map(|d| Rc::new(PreparedDetails::build(d)));
+    DETAILS_CACHE.with(|cell| {
+        if let Ok(mut slot) = cell.try_borrow_mut() {
+            *slot = Some(DetailsCacheEntry {
+                key: DetailsCacheKey {
+                    source,
+                    session: session.to_owned(),
+                    transcript_version,
+                    call_id: id.to_owned(),
+                },
+                prepared: prepared.clone(),
+            });
+        }
+    });
+    prepared
 }
 
 /// Calibrated Editor Sheet surface tokens across Default (`oc-2`) and custom themes. Every zone
@@ -164,78 +318,38 @@ fn line_counts(raw: &str) -> (usize, usize) {
     (phys, vis)
 }
 
-/// Monospace display columns for `s` (`\t` = 2 spaces, East Asian Wide / Emoji = 2 cols,
-/// combining / variation selectors = 0 cols, other chars = 1 col) so UTF-8 text never inflates
-/// horizontal scroll width by 2–4×.
-fn display_cols(s: &str) -> usize {
-    if s.is_ascii() {
-        return s.len() + s.bytes().filter(|&b| b == b'\t').count();
-    }
-    let mut cols = 0usize;
-    for ch in s.chars() {
-        cols += match ch {
-            '\t' => 2,
-            '\u{0300}'..='\u{036F}' | '\u{1AB0}'..='\u{1AFF}' | '\u{1DC0}'..='\u{1DFF}'
-            | '\u{20D0}'..='\u{20FF}' | '\u{200B}'..='\u{200F}' | '\u{FE00}'..='\u{FE0F}'
-            | '\u{FE20}'..='\u{FE2F}' => 0,
-            '\u{1100}'..='\u{115F}' | '\u{2E80}'..='\u{303E}' | '\u{3041}'..='\u{33BF}'
-            | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{A4CF}' | '\u{AC00}'..='\u{D7A3}'
-            | '\u{F900}'..='\u{FAFF}' | '\u{FE10}'..='\u{FE19}' | '\u{FE30}'..='\u{FE6F}'
-            | '\u{FF01}'..='\u{FF60}' | '\u{FFE0}'..='\u{FFE6}' | '\u{1F300}'..='\u{1FAFF}'
-            | '\u{20000}'..='\u{3FFFF}' => 2,
-            _ => 1,
-        };
-    }
-    cols
-}
-
 /// The open dialog, over the whole window: a scrim, and the Editor Sheet dialog.
 pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
-    let Some(session) = s.active_session_id() else { return Vec::new() };
+    let Some(session) = s.active_session_id() else {
+        clear_details_cache();
+        return Vec::new();
+    };
     let prefix = format!("execute-details:{session}:");
-    let Some((id, d)) = s.expanded().iter().find_map(|k| {
+    let Some((id, prep)) = s.expanded().iter().find_map(|k| {
         let id = k.strip_prefix(&prefix)?;
-        let d = s.with_transcript(session, |t| find(t, id)).flatten()?;
-        Some((id.to_owned(), d))
+        let prep = resolve_prepared(s, session, id)?;
+        Some((id.to_owned(), prep))
     }) else {
+        clear_details_cache();
         return Vec::new();
     };
     let id = id.as_str();
+    let d = &prep.details;
     let [win_w, win_h] = cx.layout_size("zoomed").or_else(|| cx.layout_size("window")).unwrap_or([1280.0, 820.0]);
     let size = crate::dialog::DialogSize::Large;
     let (w, max_dialog_h) = (size.width(win_w), size.height(win_h));
     let (sp, hairline) = (SheetPal::new(p), border_width(0.5));
-    let close = move |s: &mut S| s.expanded_mut().retain(|k| !k.starts_with("execute-details:"));
+    let close = move |s: &mut S| { let sid = s.active_session_id().map(str::to_owned); s.expanded_mut().retain_for(sid.as_deref(), |k| !k.starts_with("execute-details:")); };
 
-    let (formatted_out, json_bytes) = if d.error.is_none() && !d.output.is_empty() && d.output.len() <= MAX_JSON_FORMAT_BYTES {
-        format_execute_output(&d.output)
-    } else {
-        (String::new(), None)
-    };
-    let shown_out = if formatted_out.is_empty() { d.output.as_str() } else { formatted_out.as_str() };
-
+    let json_bytes = prep.json_bytes;
+    let shown_out = prep.shown_out();
     let natural_rows_h = |vis_rows: usize| 2.0 * PAD_Y + vis_rows as f32 * LINE_H;
-    let (code_phys, code_vis) = line_counts(&d.code);
-    let code_natural = natural_rows_h(code_vis);
-
-    let (second_phys, second_natural) = match &d.error {
-        Some(e) => {
-            let (phys, vis) = line_counts(e);
-            (phys, Some(natural_rows_h(vis)))
-        }
-        None if !shown_out.is_empty() => match Excerpt::new(shown_out) {
-            Excerpt::Whole(t) => {
-                let (phys, vis) = line_counts(t);
-                (phys, Some(natural_rows_h(vis)))
-            }
-            Excerpt::Ends { first, last, .. } => {
-                let (_, vis_first) = line_counts(first);
-                let (_, vis_last) = line_counts(last);
-                (1, Some(OVERSIZED_BANNER_H + natural_rows_h(vis_first + 1 + vis_last)))
-            }
-        },
-        None => (0, None),
-    };
+    let (code_phys, code_natural) = (prep.code_phys, natural_rows_h(prep.code_vis));
+    let second_phys = prep.second_phys;
+    let second_natural = prep.second_layout.as_ref().map(|layout| match layout {
+        SecondLayout::Normal { vis_rows } => natural_rows_h(*vis_rows),
+        SecondLayout::Oversized { vis_rows, .. } => OVERSIZED_BANNER_H + natural_rows_h(*vis_rows),
+    });
 
     // One shared gutter width across Code and Output/Error (`>= 36 pt`) so the vertical divider
     // runs in a single unbroken column from header to bottom edge.
@@ -251,7 +365,7 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
         .shrink()
         .min_h(0.0)
         .clip_rounded(RADIUS)
-        .child(build_header(p, &sp, &d, close))
+        .child(build_header(p, &sp, d, close))
         .child(el().key("head-rule").w_full().h(hairline).fill(p.border))
         .child(zone(
             s,
@@ -283,23 +397,23 @@ pub fn overlay<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
             },
             ZoneContent::Ink { raw: err, color: p.danger },
         ));
-    } else if let Some(nat_h) = second_natural {
-        let content = match Excerpt::new(shown_out) {
-            Excerpt::Whole(whole) => {
+    } else if let (Some(nat_h), Some(layout)) = (second_natural, prep.second_layout.as_ref()) {
+        let content = match layout {
+            SecondLayout::Normal { .. } => {
                 if let Some(limit) = json_bytes.filter(|&n| n <= MAX_SYNTAX_BYTES) {
-                    ZoneContent::Syntax { raw: whole, lang: "json", limit }
-                } else if json_bytes.is_none() && second_phys <= 2 && whole.len() <= 64 {
-                    ZoneContent::Ink { raw: whole, color: p.term_fg }
+                    ZoneContent::Syntax { raw: shown_out, lang: "json", limit }
+                } else if json_bytes.is_none() && second_phys <= 2 && shown_out.len() <= 64 {
+                    ZoneContent::Ink { raw: shown_out, color: p.term_fg }
                 } else {
-                    ZoneContent::Plain(whole)
+                    ZoneContent::Plain(shown_out)
                 }
             }
-            Excerpt::Ends { first, last, bytes } => ZoneContent::Oversized(Box::new(OversizedZone {
+            SecondLayout::Oversized { first, last, bytes, .. } => ZoneContent::Oversized(Box::new(OversizedZone {
                 session: session.to_owned(),
                 call_id: id.to_owned(),
-                first: first.to_owned(),
-                last: last.to_owned(),
-                bytes,
+                first: first.clone(),
+                last: last.clone(),
+                bytes: *bytes,
             })),
         };
         body = body.child(el().key("zone-rule").w_full().h(hairline).fill(p.border)).child(zone(
@@ -498,195 +612,6 @@ fn zone<S: TimelineHost>(s: &S, p: &Pal, sp: &SheetPal, spec: ZoneSpec<'_>, cont
         .child(copy_holder)
 }
 
-#[derive(Clone, Copy)]
-struct LineLayout {
-    dialog_w: f32,
-    gutter_w: f32,
-    hairline: f32,
-    rail_bg: Color,
-    rail_rule: Color,
-    num_ink: Color,
-    lead_glyph: Option<&'static str>,
-    sticky_gutter: bool,
-}
-
-#[derive(Clone, Copy)]
-enum GutterMark {
-    Glyph(&'static str),
-    Number(usize),
-    Blank,
-}
-
-#[derive(Clone, Copy)]
-struct VisualRow {
-    start: usize,
-    end: usize,
-    mark: GutterMark,
-}
-
-fn expand_visual_rows(raw: &str, lead_glyph: Option<&'static str>) -> (Vec<VisualRow>, usize) {
-    let mut rows = Vec::new();
-    let (mut max_cols, mut at) = (0usize, 0usize);
-    for (phys_idx, line) in raw.split('\n').enumerate() {
-        let line_end = at + line.len();
-        let first_mark = match (phys_idx, lead_glyph) {
-            (0, Some(g)) => GutterMark::Glyph(g),
-            _ => GutterMark::Number(phys_idx + 1),
-        };
-        if line.len() <= MAX_SHAPED_LINE_BYTES {
-            max_cols = max_cols.max(display_cols(line));
-            rows.push(VisualRow { start: at, end: line_end, mark: first_mark });
-        } else {
-            let mut cur = 0usize;
-            while cur < line.len() {
-                let next = line.floor_char_boundary((cur + MAX_SHAPED_LINE_BYTES).min(line.len()));
-                let cut = if next > cur { next } else { line.ceil_char_boundary(cur + 1) };
-                let chunk = &line[cur..cut];
-                max_cols = max_cols.max(display_cols(chunk));
-                let mark = if cur == 0 { first_mark } else { GutterMark::Glyph("↪") };
-                rows.push(VisualRow { start: at + cur, end: at + cut, mark });
-                cur = cut;
-            }
-        }
-        at = line_end + 1;
-    }
-    (rows, max_cols)
-}
-
-fn gutter_cell(layout: LineLayout, mark: GutterMark) -> El {
-    let label_str: Option<Cow<'static, str>> = match mark {
-        GutterMark::Glyph(g) => Some(Cow::Borrowed(g)),
-        GutterMark::Number(n) => Some(Cow::Owned(n.to_string())),
-        GutterMark::Blank => None,
-    };
-    let mut cell = row()
-        .key("g").w(layout.gutter_w).h(LINE_H).pr(8.0).justify_end().center_y()
-        .fill(layout.rail_bg);
-    if layout.sticky_gutter {
-        cell = cell.sticky_left(0.0);
-    }
-    if let Some(s) = label_str {
-        cell = cell.child(align_baseline(text(s.into_owned()).font(GUTTER_FONT).color(layout.num_ink), CODE_FONT, GUTTER_FONT));
-    }
-    cell.child(el().pin(None, Some(0.0), Some(0.0), Some(0.0)).w(layout.hairline).fill(layout.rail_rule).inert())
-}
-
-fn shape_visual_row(
-    p: &Pal,
-    raw: &str,
-    vrow: VisualRow,
-    paint: Option<(&Side, &rune_kit::syntax::SyntaxTheme, usize)>,
-    ink: Option<Color>,
-    layout: LineLayout,
-    idx: usize,
-) -> El {
-    let slice = &raw[vrow.start..vrow.end];
-    let spans: Vec<Span> = match (ink, paint) {
-        (None, Some((side, theme, limit))) if vrow.start < limit => {
-            theme.spans(&side.within(vrow.start..vrow.end.min(limit)), 0)
-        }
-        _ => Vec::new(),
-    };
-    let (shown, spans) = expand_tabs(slice, spans);
-    let base_ink = ink.unwrap_or(p.syntax.parameter);
-    row()
-        .key(format!("l-{idx}")).w_full().h(LINE_H).items_start()
-        .child(gutter_cell(layout, vrow.mark))
-        .child(row().key("c").h(LINE_H).pl(CODE_PL).pr(CODE_PR).center_y().child(readable(p, text(shown).font(CODE_FONT).color(base_ink).spans(spans).nowrap())))
-}
-
-fn build_lines<S: TimelineHost>(
-    p: &Pal,
-    raw: &str,
-    lang: Option<(&'static str, usize)>,
-    ink: Option<Color>,
-    layout: LineLayout,
-) -> (El, f32) {
-    let theme = syntax(p);
-    let paint = lang.map(|(l, limit)| {
-        let prefix = &raw[..raw.floor_char_boundary(limit.min(raw.len()))];
-        (Side(rune_kit::syntax::Highlighter::builtin().highlight(Some(l), prefix)), limit)
-    });
-
-    let (vrows, max_cols) = expand_visual_rows(raw, layout.lead_glyph);
-    let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
-    let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * max_cols as f32 + CODE_PR);
-    let ascii = raw.len() <= 65_536 && raw.is_ascii();
-    let layout = LineLayout { sticky_gutter: !ascii || min_w - layout.dialog_w > 0.5, ..layout };
-    let list = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
-
-    if vrows.len() <= VIRTUAL_LINES {
-        let mut list = list;
-        let paint_ref = paint.as_ref().map(|(side, limit)| (side, &theme, *limit));
-        for (idx, &vrow) in vrows.iter().enumerate() {
-            list = list.child(shape_visual_row(p, raw, vrow, paint_ref, ink, layout, idx));
-        }
-        return (list, min_w);
-    }
-
-    let (count, raw_rc, vrows, pal) = (vrows.len(), Rc::<str>::from(raw), Rc::new(vrows), *p);
-    let version = (raw.len(), count, pal.theme, pal.generation, pal.dark, ink.is_some(), layout.sticky_gutter);
-    let el = list
-        .growth(GrowthSpec::default())
-        .virtual_rows(count, LINE_H, move |_: &S, idx| Cow::Owned(format!("l-{idx}")), move |_: &S, idx| {
-            let paint_ref = paint.as_ref().map(|(side, limit)| (side, &theme, *limit));
-            shape_visual_row(&pal, &raw_rc, vrows[idx], paint_ref, ink, layout, idx)
-        })
-        .virtual_rows_version(version)
-        .virtual_overscan(0.5, 0.25);
-    (el, min_w)
-}
-
-fn oversized_banner<S: TimelineHost>(p: &Pal, session: &str, call_id: &str, bytes: usize, layout: LineLayout) -> El {
-    let (session, call_id) = (session.to_owned(), call_id.to_owned());
-    let save = opencode_i18n::t!("rune.scale.save");
-    let notice = opencode_i18n::t!("rune.scale.tooLarge", size = format!("{} B", opencode_i18n::integer(bytes as i64)));
-    row()
-        .key("oversized-banner").w_full().h(OVERSIZED_BANNER_H).gap(8.0)
-        .pl(layout.gutter_w + CODE_PL).pr(CODE_PR + 24.0).pt(4.0).center_y()
-        .child(text(notice).font(UI).color(p.muted))
-        .child(
-            row()
-                .key("save-raw").role("button").focusable(true).focus_default(p).label_static(save)
-                .px(8.0).min_h(22.0).center().radius(5.0).fill(p.layer2).hover(p.hover)
-                .on_press(move |s: &mut S, tx: &mut Tx| s.save_tool_output(&session, &call_id, tx))
-                .child(text(save).font(UI_MED).color(p.text)),
-        )
-}
-
-fn build_oversized_preview(p: &Pal, first: &str, last: &str, layout: LineLayout) -> (El, f32) {
-    let (first_rows, c1) = expand_visual_rows(first, layout.lead_glyph);
-    let (mut last_rows, c2) = expand_visual_rows(last, None);
-    for (i, r) in last_rows.iter_mut().enumerate() {
-        r.mark = if i == 0 { GutterMark::Blank } else { GutterMark::Glyph("↪") };
-    }
-    let code_ch = rune::text::measure("0", &[], CODE_FONT, None).0;
-    let min_w = layout.dialog_w.max(layout.gutter_w + CODE_PL + code_ch * c1.max(c2).max(1) as f32 + CODE_PR);
-    let ascii = first.len() + last.len() <= 65_536 && first.is_ascii() && last.is_ascii();
-    let layout = LineLayout { sticky_gutter: !ascii || min_w - layout.dialog_w > 0.5, ..layout };
-    let mut rows = col().key("rows").dir(Direction::Ltr).w_full().min_w(min_w).py(PAD_Y).selection_group(true);
-    let mut idx = 0usize;
-    for r in first_rows {
-        rows = rows.child(shape_visual_row(p, first, r, None, None, layout, idx));
-        idx += 1;
-    }
-    rows = rows.child(shape_visual_row(
-        p,
-        "…",
-        VisualRow { start: 0, end: "…".len(), mark: GutterMark::Glyph("⋮") },
-        None,
-        Some(p.faint),
-        layout,
-        idx,
-    ));
-    idx += 1;
-    for r in last_rows {
-        rows = rows.child(shape_visual_row(p, last, r, None, None, layout, idx));
-        idx += 1;
-    }
-    (rows, min_w)
-}
-
 /// Pretty-prints compact JSON results from Code Mode `execute` output while preserving any
 /// trailing `Warnings:` / `Logs:` section (`packages/util/src/execute-output.ts`), returning
 /// the byte length of the JSON prefix when valid JSON was formatted.
@@ -720,14 +645,26 @@ pub(super) fn assistant_parts(t: &opencode_kit::model::Transcript) -> impl Itera
         .flatten()
 }
 
+fn assistant_parts_rev(t: &opencode_kit::model::Transcript) -> impl Iterator<Item = &Part> {
+    t.messages
+        .iter()
+        .rev()
+        .filter_map(|m| match m {
+            Message::Assistant(a) => Some(&a.parts),
+            Message::Note { step, .. } => Some(&step.parts),
+            _ => None,
+        })
+        .flat_map(|parts| parts.iter().rev())
+}
+
 fn has_call(t: &opencode_kit::model::Transcript, id: &str) -> bool {
-    assistant_parts(t).any(|part| matches!(part, Part::Tool(tool) if &*tool.id == id))
+    assistant_parts_rev(t).any(|part| matches!(part, Part::Tool(tool) if &*tool.id == id))
 }
 
 /// Call `id` of the transcript, as the dialog shows it.
 fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
     let norm = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
-    assistant_parts(t).find_map(|part| match part {
+    assistant_parts_rev(t).find_map(|part| match part {
         Part::Tool(tool) if &*tool.id == id => {
             let (status, payload) = (&tool.status, &tool.payload);
             let c = Call::from_payload(id, &tool.name, status, payload);
@@ -735,7 +672,7 @@ fn find(t: &opencode_kit::model::Transcript, id: &str) -> Option<Details> {
             let output = if *status != ToolStatus::Completed || error.is_some() {
                 String::new()
             } else {
-                let t = norm(&super::plain::clean(super::output(&c))).trim_end().to_owned();
+                let t = norm(&super::plain::clean(&super::output(&c))).trim_end().to_owned();
                 if t.is_empty() || t == "undefined" { String::new() } else { t }
             };
             let inp = payload.input();

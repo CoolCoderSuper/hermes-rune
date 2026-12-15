@@ -1,7 +1,7 @@
 //! A diagram in a reply opens full size: the expand button on its card (shown on hover), a
 //! double-click on it, or Space while the pointer is over it grows the card out of its place in
-//! the reply to fill the window over a scrim. There a pinch, ⌘+ and ⌘− zoom it, two fingers or
-//! a drag pan it, ⌘0 fits it again, and Esc, Space or a click outside shrinks it back into its
+//! the reply to fill the window over a scrim. There a mouse wheel, pinch, ⌘+ and ⌘− zoom it, two
+//! fingers or a drag pan it, ⌘0 fits it again, and Esc, Space or a click outside shrinks it back into its
 //! place. In the column a wide diagram shrinks only as far as `DIAGRAM_MIN_SCALE` (so its labels
 //! stay readable) and past that scrolls sideways, as a wide table or code block does; this is
 //! where it's read whole.
@@ -145,10 +145,10 @@ impl Diagrams {
             .capacity()
             .saturating_mul(std::mem::size_of::<u64>() + std::mem::size_of::<Seen>() + 1);
         let mut add_seen = |s: &Seen| {
-            if seen_rc.insert(Rc::as_ptr(&s.source).cast::<()>() as usize) {
+            if seen_rc.insert(Rc::as_ptr(&s.source).cast::<()>().addr()) {
                 total = total.saturating_add(s.source.len());
             }
-            if seen_rc.insert(Rc::as_ptr(&s.style) as usize) {
+            if seen_rc.insert(Rc::as_ptr(&s.style).addr()) {
                 total = total.saturating_add(std::mem::size_of::<MarkdownStyle>());
             }
         };
@@ -240,16 +240,19 @@ pub fn key<S: TimelineHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// The reply's diagram card `card`, with its expand button; `style` draws it again full size.
 pub fn frame<S: TimelineHost>(p: &Pal, card: El, d: &DiagramFrame<'_>, style: &Rc<MarkdownStyle>) -> El {
-    let id = id_of(d.source);
-    let hidden = SHOWN.get() == Some(id);
     // Too wide at its least scale, the card takes its drawing's width and the column scrolls
     // over it (`scroll_x` content is `max-content`, never narrower than the column); the expand
     // button stays pinned to the column's edge, not the card's.
     let card = el().key("diagram-scroll").w_full().scroll_x().scroll_edge_fade(SCROLL_FADE).child(card);
-    let wrap = el().w_full().opacity(if hidden { 0.0 } else { 1.0 }).opacity_motion(INSTANT).child(card);
+    // Like packages/session-ui/src/components/markdown-code-machine.ts, a live
+    // drawing can be the last good lines, not the source currently arriving.
+    // Keep the scroll child mounted, but never register those bytes for preview.
+    let wrap = el().w_full().opacity_motion(INSTANT).child(card);
     if d.open {
         return wrap;
     }
+    let id = id_of(d.source);
+    let wrap = wrap.opacity(if SHOWN.get() == Some(id) { 0.0 } else { 1.0 });
     let (source, style) = (Rc::<str>::from(d.source), style.clone());
     wrap.hover_group_focus()
         .on_layout_tx(move |s: &mut S, rect, tx| {

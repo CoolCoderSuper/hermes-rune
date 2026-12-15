@@ -1,37 +1,44 @@
 //! Keyboard navigation and shortcuts inside the open model preset menu
 //! (`packages/app/src/providers/models/preset-menu.tsx` `onKeyDown`, `opencode#69456`).
 
-use rune::{Key, KeyEvent, Tx};
+use rune::{Key, KeyEvent, KeyPlatform, Tx};
 
 use super::actions::{
     apply_preset, flip_speed, move_highlight, next_provider, open_speeds, remove_active_preset,
     reorder_active_preset, set_effort, set_speed, set_view, toggle_favorite_row,
 };
-use super::state::{Entry, PresetView, active_row, effective_view, entries};
+use super::state::{Entry, PresetView, SpeedEvent, SpeedMenu, active_row, effective_view, entries};
 use super::{effort_scale, ordered_speeds, step_effort};
 use crate::pickers::{PickerHost, menu};
 
-fn is_mod(ev: &KeyEvent) -> bool {
-    if cfg!(target_os = "macos") {
-        ev.mods.cmd && !ev.mods.ctrl
+/// Whether the platform's primary shortcut modifier is held without the other primary/meta key:
+/// `⌘` without Control on macOS, `Ctrl` without Super/Win elsewhere. Rune reports `mods.cmd`
+/// alongside `mods.logo` on macOS and alongside `mods.ctrl` on Windows/Linux (and `logo || ctrl`
+/// on web), so non-macOS must reject `logo` rather than `cmd`.
+fn is_mod(ev: &KeyEvent, tx: &Tx) -> bool {
+    let m = ev.mods;
+    if tx.key_platform() == KeyPlatform::Mac {
+        (m.cmd || m.logo) && !m.ctrl
     } else {
-        ev.mods.ctrl && !ev.mods.cmd
+        (m.ctrl || m.cmd) && !m.logo
     }
 }
 
-fn letter_key(ev: &KeyEvent, target: char) -> bool {
+fn letter_key(ev: &KeyEvent, tx: &Tx, target: char) -> bool {
     let lower = target.to_ascii_lowercase();
     match &ev.key {
         Key::Command(c) => c.to_ascii_lowercase() == lower,
-        Key::Text(t) => t.len() == 1 && t.as_bytes()[0].to_ascii_lowercase() == lower as u8,
+        Key::Text(t) if t.len() == 1 && t.as_bytes()[0].to_ascii_lowercase() == lower as u8 => true,
+        Key::Text(_) => tx.key_base().is_some_and(|c| c.to_ascii_lowercase() == lower),
         _ => false,
     }
 }
 
-fn digit_key(ev: &KeyEvent) -> Option<usize> {
+fn digit_key(ev: &KeyEvent, tx: &Tx) -> Option<usize> {
     let ch = match &ev.key {
         Key::Command(c) => Some(*c),
         Key::Text(t) if t.len() == 1 => t.chars().next(),
+        Key::Text(_) => tx.key_base(),
         _ => None,
     }?;
     ('1'..='9').contains(&ch).then(|| (ch as u8 - b'0') as usize)
@@ -39,11 +46,19 @@ fn digit_key(ev: &KeyEvent) -> Option<usize> {
 
 /// Handles a key press while the experimental model preset menu is open.
 pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    // The grip leaves focus in search. Don't let a shortcut change the list or the preset
+    // under a held pointer. Rune normally handles Escape itself via a cancelled drag.
+    if s.pickers().preset_menu.drag.engaged() {
+        if ev.key == Key::Escape {
+            s.pickers_mut().preset_menu.drag.cancel();
+        }
+        return true;
+    }
     if s.pickers().search.is_composing() {
         return false;
     }
-    let mod_down = is_mod(ev);
-    let any_mod = ev.mods.cmd || ev.mods.ctrl || ev.mods.alt;
+    let mod_down = is_mod(ev, tx);
+    let any_mod = ev.mods.cmd || ev.mods.ctrl || ev.mods.alt || ev.mods.logo;
 
     // The model command closes the menu it opened.
     if crate::keymap::Bind::Model.matches_tx(ev, tx) {
@@ -52,22 +67,33 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // While the speed submenu is open, arrows, Enter, and Escape stay in it.
-    if let Some(speed_idx) = s.pickers().preset_menu.speeds_open
-        && !mod_down
-        && !ev.mods.alt
+    if let SpeedMenu::Open(speed_idx) = s.pickers().preset_menu.speed_menu
+        && !any_mod
     {
-        let speeds = active_row(s).map(|row| ordered_speeds(&s.pickers().speeds_for(&row.model.key)));
-        if let Some(speeds) = speeds {
+        // A catalog refresh can remove the submenu while search still has focus.
+        let offered = active_row(s).map(|row| s.pickers().speeds_for(&row.model.key)).unwrap_or_default();
+        if offered.len() < 2 {
+            open_speeds(s, false);
+        } else {
+            let speeds = ordered_speeds(&offered);
             match ev.key {
                 Key::Down | Key::Up => {
-                    let delta = if ev.key == Key::Down { 1i32 } else { -1i32 };
-                    let next = (speed_idx as i32 + delta).clamp(0, (speeds.len().saturating_sub(1)) as i32) as usize;
-                    s.pickers_mut().preset_menu.speeds_open = Some(next);
+                    let delta = if ev.key == Key::Down { 1 } else { -1 };
+                    let last = speeds.len().saturating_sub(1);
+                    let menu = &mut s.pickers_mut().preset_menu.speed_menu;
+                    menu.step(SpeedEvent::Move { delta, last });
+                    if let SpeedMenu::Open(index) = *menu {
+                        tx.scroll_into_view_in("speed-options", super::tune::option_key(speeds[index].as_deref()));
+                    }
                     return true;
                 }
                 Key::Enter => {
-                    let chosen = speeds.get(speed_idx).cloned().flatten();
-                    set_speed(s, chosen, false);
+                    if let Some(chosen) = speeds.get(speed_idx) {
+                        set_speed(s, chosen.clone(), false);
+                    } else {
+                        // A vanished tier isn't a selection of Standard.
+                        open_speeds(s, false);
+                    }
                     return true;
                 }
                 Key::Escape => {
@@ -83,7 +109,7 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     if mod_down
         && !ev.mods.alt
         && !ev.mods.shift
-        && let Some(num) = digit_key(ev)
+        && let Some(num) = digit_key(ev, tx)
     {
         let picked = entries(s).into_iter().find_map(|entry| match entry {
             Entry::Row { row, number: Some(n), .. } if n == num => Some(row.preset),
@@ -98,6 +124,10 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
     // Mod+Enter toggles between Favorites and All views.
     if mod_down && !ev.mods.alt && !ev.mods.shift && ev.key == Key::Enter {
+        // The one list has no other view.
+        if s.picker_presets_single_list() {
+            return true;
+        }
         let next = if effective_view(s.pickers()) == PresetView::All {
             PresetView::Presets
         } else {
@@ -108,25 +138,26 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     }
 
     // Mod+F stars or unstars the active row.
-    if mod_down && !ev.mods.alt && !ev.mods.shift && letter_key(ev, 'f') {
+    if mod_down && !ev.mods.alt && !ev.mods.shift && letter_key(ev, tx, 'f') {
         let active_id = active_row(s).map(|r| r.id);
         if let Some(id) = active_id {
-            toggle_favorite_row(s, &id);
+            toggle_favorite_row(s, &id, tx);
         }
         return true;
     }
 
     // Alt+Up / Alt+Down reorders a preset within its account group.
-    if ev.mods.alt && !mod_down && matches!(ev.key, Key::Up | Key::Down) {
+    let alt_only = ev.mods.alt && !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.logo;
+    if alt_only && matches!(ev.key, Key::Up | Key::Down) {
         let delta = if ev.key == Key::Down { 1 } else { -1 };
         reorder_active_preset(s, delta, tx);
         return true;
     }
 
     // Alt+F toggles fast speed; Alt+Shift+F opens/closes the speed submenu.
-    if ev.mods.alt && !mod_down && letter_key(ev, 'f') {
+    if alt_only && letter_key(ev, tx, 'f') {
         if ev.mods.shift {
-            let was_open = s.pickers().preset_menu.speeds_open.is_some();
+            let was_open = s.pickers().preset_menu.speed_menu.is_open();
             open_speeds(s, !was_open);
         } else {
             flip_speed(s, false);
@@ -145,7 +176,7 @@ pub fn handle<S: PickerHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
             pk.search.text.clear();
             pk.search.set_selection(0, 0);
             pk.preset_menu.active.clear();
-            pk.preset_menu.speeds_open = None;
+            pk.preset_menu.speed_menu.step(SpeedEvent::Close);
             tx.scroll_to_y("model-presets-scroll", 0.0);
         } else {
             s.close_picker_with(menu::CloseReason::Escape, tx);

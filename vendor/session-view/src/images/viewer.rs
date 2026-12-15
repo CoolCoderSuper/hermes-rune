@@ -255,11 +255,12 @@ pub(crate) fn reply_strip<S: TimelineHost>(s: &S, target_id: &str) -> Option<Gal
                     if let Some(opencode_kit::model::Message::Assistant(a)) = t.messages.get(*message)
                         && let Some(opencode_kit::model::Part::Text { text: body }) = a.parts.get(*part)
                     {
+                        let body_cow = body.as_cow();
                         let body = s
                             .line_hold()
                             .paced(&t.session, &a.id, *part)
-                            .filter(|&n| body.is_char_boundary(n))
-                            .map_or(body.as_str(), |n| &body[..n]);
+                            .filter(|&n| body_cow.is_char_boundary(n))
+                            .map_or(body_cow.as_ref(), |n| &body_cow[..n]);
                         let chips = crate::session_chips::chips(s, body);
                         let src = chips.as_deref().unwrap_or(body);
                         let before = reply_items.len();
@@ -298,11 +299,11 @@ pub(crate) fn reply_strip<S: TimelineHost>(s: &S, target_id: &str) -> Option<Gal
                     if cfg.turn {
                         let idx = *reply as usize;
                         let range = crate::media::turn::turn_range(t, idx);
-                        let last_text = crate::timeline::parts::last_reply_text(&t.messages[idx]).unwrap_or("");
+                        let last_text = crate::timeline::parts::last_reply_text(&t.messages[idx]).filter(|p| p.may_have_tick()).map_or(std::borrow::Cow::Borrowed(""), opencode_kit::model::ProseText::as_cow);
                         if let Some(media) = crate::media::turn::turn_gallery_media(
                             crate::media::turn::turn_id(t, idx),
                             &t.messages[range],
-                            last_text,
+                            &last_text,
                             &cfg,
                             s.timeline_detail(),
                         ) {
@@ -521,7 +522,8 @@ pub fn poll<S: TimelineHost>(s: &mut S, now: f64, tx: &mut Tx) -> bool {
     // Touch the tracked host store only when a clip changes, a full-res lightbox fetch/decode
     // transitions state, or a zoom glide is running.
     let active = s.active_session_id();
-    let clips = s.media_store().videos.poll(active, tx) | s.media_store().audio.poll(active, tx);
+    let animate_hide = s.smooth_timeline() && !s.reduced_motion();
+    let clips = s.media_store().videos.poll(active, animate_hide, tx) | s.media_store().audio.poll(active, tx);
     if clips { let _ = s.media_store_mut(); }
     let event = {
         let store = s.media_store();

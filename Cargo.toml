@@ -12,11 +12,13 @@ rusqlite = { version = "0.32", features = ["bundled"] }
 serde_json = "1"
 tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 uuid = { version = "1", features = ["v4"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-rune = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740", default-features = false, features = ["accessibility", "dbus", "hunspell", "metal-backend", "native-file-dialog", "svg", "x11"] }
-rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-opencode-kit = { git = "https://github.com/anomalyco/opencode-rune", rev = "8cf24d458aada92f6ddec0d22b535707919b1f1c" }
+
+# Match packages/desktop/Cargo.toml at the OpenCode revision below, including the patches.
+rune-kit = { package = "rune-kit-core", git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
+rune-knobs = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407", default-features = false, features = ["accessibility", "dbus", "hunspell", "metal-backend", "native-file-dialog", "svg", "x11"] }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
+opencode-kit = { git = "https://github.com/anomalyco/opencode", rev = "fd442eb3da5a3a403310fb24ca3cd4fe1a1a5464" }
 session-view = { path = "vendor/session-view" }
 
 [target.'cfg(windows)'.dependencies]
@@ -30,10 +32,10 @@ windows = { version = "0.62.2", features = ["Data_Xml_Dom", "UI_Notifications", 
 winresource = "0.1"
 
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
-naga = { git = "https://github.com/anomalyco/rune", rev = "1cd22b169dc4d4dd980b0d1a0d15fe671372f740" }
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "7a47e93a616679d9f405d224c0622586569d9407" }
 
 [profile.dev]
 debug = 0

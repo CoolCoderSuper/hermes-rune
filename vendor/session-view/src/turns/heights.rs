@@ -5,7 +5,8 @@
 //! never over-estimates and leaves the kept tail shorter than the viewport (which would stop the
 //! sticky header mid-screen and jump upward when earlier rows prepend on `SettleTail`).
 
-use super::view::{ROW_MIN_H, is_work, plan, run_events, work_key};
+use super::plan::GroupPlan;
+use super::view::{ROW_MIN_H, is_work, run_events, work_key};
 use super::{Step, call, file_like, grouped_read, named_skill, script_change};
 use crate::TimelineHost;
 
@@ -13,7 +14,7 @@ use crate::TimelineHost;
 /// trailing row heights lazily from the cached [`crate::timeline::Projection`] only when opening
 /// at the pinned end.
 pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str, group_key: &str) {
-    crate::disclosure::press_group_lazy(s, tx, group_key, 0.0, |s, vh| {
+    crate::disclosure::press_group_lazy(s, tx, Some(session), group_key, 0.0, |s, vh| {
         if s.active_session_id() != Some(session) {
             return None;
         }
@@ -27,51 +28,56 @@ pub fn press_group<S: TimelineHost>(s: &mut S, tx: &mut rune::Tx, session: &str,
             let crate::timeline::RowContent::Turn { start, end, detail: turn_row, .. } = &row.content else {
                 return None;
             };
-            let (end, live) = proj.turn_bounds(*start, *end, turn_row.live);
+            let (end, turn_live) = proj.turn_bounds(*start, *end, turn_row.live);
+            let live = turn_live && turn_row.live;
             let visible = &t.messages[..t.visible_len(s.session_revert(session))];
-            if let crate::timeline::TurnRowKind::Group { after_changes, group, .. } = &turn_row.kind
+            if let crate::timeline::TurnRowKind::Group { after_changes, group, fold: None } = &turn_row.kind
                 && let Some(last) = group.last()
                 && let Some(slice) = visible.get(*start..*start + last.entry as usize + 1)
-                && let Some(steps) = crate::timeline::group_hash::steps_from_locs(group, slice, script_diffs)
+                && let Some(prepared) = crate::timeline::group_hash::plan::resolve(s, t, group_key, *start, group, live, flat && *after_changes, true)
             {
-                let extra_after = crate::timeline::group_hash::extra_after_for(&steps, flat && *after_changes);
-                return tail_skip_for_steps(s, session, group_key, &steps, live, &extra_after, vh);
+                let plan = prepared.plan;
+                let rows = plan.runs.len();
+                // Only resolve rows the backward walk actually measures.
+                return crate::disclosure::tail_skip_by(vh, rows, |idx| {
+                    let (i, n) = plan.runs[idx];
+                    if let Some(steps) = &prepared.fresh {
+                        return row_height(s, session, group_key, &steps[i..i + n], live, &plan);
+                    }
+                    let locs = &group[i..i + n];
+                    if let [loc] = locs {
+                        return loc.step(slice, script_diffs).map_or(ROW_MIN_H, |step| {
+                            row_height(s, session, group_key, &[step], live, &plan)
+                        });
+                    }
+                    crate::timeline::group_hash::steps_from_locs(locs, slice, script_diffs).map_or(ROW_MIN_H, |steps| {
+                        row_height(s, session, group_key, &steps, live, &plan)
+                    })
+                })
+                .map(|skip| (skip, rows));
             }
             let slice = visible.get(*start..end.min(visible.len()))?;
             let entries = crate::timeline::entries_in(visible, slice, &detail);
-            let blocks = super::fold_with_flags((session, *start), &entries, live, &detail, script_diffs, flatten_cm);
+            let phase = super::Phase::of(&entries, turn_live, end == visible.len() && s.is_session_stopped(session));
+            let blocks = super::fold_turn((session, *start), &entries, phase, &detail, script_diffs, flatten_cm);
             let placement = super::script_output_for_blocks(&blocks, flat);
             let idx = Some(turn_row.block as usize)
                 .filter(|&bi| matches!(blocks.get(bi), Some(super::Block::Group { key, .. }) if key == group_key))
                 .or_else(|| blocks.iter().position(|b| matches!(b, super::Block::Group { key, .. } if key == group_key)))?;
-            let Some(super::Block::Group { steps, .. }) = blocks.get(idx) else {
+            let Some(super::Block::Group { steps, at, .. }) = blocks.get(idx) else {
                 return None;
             };
-            tail_skip_for_steps(s, session, group_key, steps, live, &placement.after_changes, vh)
+            let at = std::rc::Rc::new(crate::timeline::GroupLocs::new(at.clone()));
+            let plan = GroupPlan::new(s, session, steps, at, live, &placement.after_changes, &[]);
+            let rows = plan.runs.len();
+            crate::disclosure::tail_skip_by(vh, rows, |idx| {
+                let (i, n) = plan.runs[idx];
+                row_height(s, session, group_key, &steps[i..i + n], live, &plan)
+            })
+            .map(|skip| (skip, rows))
         })
         .flatten()
     });
-}
-
-fn tail_skip_for_steps<S: TimelineHost>(
-    s: &S,
-    session: &str,
-    group_key: &str,
-    steps: &[Step],
-    live: bool,
-    extra_after: &std::collections::HashSet<&str>,
-    vh: f32,
-) -> Option<usize> {
-    let runs = plan(steps);
-    if runs.len() <= 1 {
-        return None;
-    }
-    let flat = s.full_codemode(session) && !s.flatten_code_mode();
-    let placement = super::script_output_for_steps(steps, flat);
-    crate::disclosure::tail_skip_by(vh, runs.len(), |idx| {
-        let (i, n) = runs[idx];
-        row_height(s, session, group_key, &steps[i..i + n], live, &placement, extra_after)
-    })
 }
 
 /// Conservative lower bound on what one planned row of an open group draws.
@@ -81,8 +87,7 @@ fn row_height<S: TimelineHost>(
     group: &str,
     steps: &[Step],
     live: bool,
-    placement: &crate::tools::script::OutputPlacement<'_>,
-    extra_after: &std::collections::HashSet<&str>,
+    plan: &GroupPlan,
 ) -> f32 {
     let Some(first) = steps.first() else { return ROW_MIN_H };
     match first {
@@ -98,15 +103,15 @@ fn row_height<S: TimelineHost>(
         Step::Thought { msg, index, .. } => thought_run_height(s, msg, *index, steps),
         // `grouped_notice` is a 16 pt line with 0 overhang + 16 pt `GROUP_GAP` = 32 pt (`ROW_MIN_H`).
         Step::Notice(_) => ROW_MIN_H,
-        Step::Text { body } => prose_height(body, PROSE_MAX_BYTES, 110.0, 16.0).max(ROW_MIN_H),
+        Step::Text { body } => prose_height(&body.prefix(PROSE_MAX_BYTES), PROSE_MAX_BYTES, 110.0, 16.0).max(ROW_MIN_H),
         st if grouped_read(st) || named_skill(st) => ROW_MIN_H,
         _ if file_like(first) || matches!(first, Step::Change { .. }) => {
-            file_run_height(s, session, steps, &placement.output_after)
+            file_run_height(s, session, steps, &plan.output)
         }
         st if st.tool_ref().is_some() => {
             let Some(t) = st.tool_ref() else { return ROW_MIN_H };
             let c = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
-            let after_changes = placement.after_changes.contains(t.id) || extra_after.contains(t.id);
+            let after_changes = plan.after.contains(t.id);
             let is_shell_msg = c.summary().shell_message;
             let cx = crate::tools::Ctx { session, live: live || is_shell_msg, sticky: 0.0 };
             if crate::tools::shows_body_with(s, cx, &c, after_changes) {
@@ -123,7 +128,7 @@ fn file_run_height<S: TimelineHost>(
     s: &S,
     session: &str,
     steps: &[Step],
-    output_after: &std::collections::HashMap<String, (&str, String)>,
+    output_after: &std::collections::HashMap<String, (String, String)>,
 ) -> f32 {
     let mut i = 0;
     let mut sub_runs = 0usize;
@@ -174,9 +179,9 @@ fn tool_body_height<S: TimelineHost>(
     }
     match c.name {
         "shell" | "bash" => {
-            let out = crate::tools::current_output(s, c);
+            let out_len = crate::tools::current_output_len(s, c);
             let open = crate::tools::Display::of(s, cx, c, true).open();
-            if out.len() > crate::tools::LOG_INLINE {
+            if out_len > crate::tools::LOG_INLINE {
                 // `Excerpt::Ends` card: 80 pt total while shut (`32 + 48`), ~144 pt when expanded.
                 return if open { 108.0 } else { 48.0 };
             }
@@ -185,9 +190,10 @@ fn tool_body_height<S: TimelineHost>(
                 return 24.0;
             }
             let cmd_h = if c.summary().command().is_some_and(|cmd| !cmd.is_empty()) { 40.0 } else { 0.0 };
-            let out_h = if out.is_empty() {
+            let out_h = if out_len == 0 {
                 0.0
             } else {
+                let out = crate::tools::current_output(s, c);
                 let slice = &out[..out.floor_char_boundary(out.len().min(4096))];
                 20.0 + slice.lines().take(11).count().max(1) as f32 * 20.0
             };
@@ -203,19 +209,17 @@ fn tool_body_height<S: TimelineHost>(
             let (_, limit) = crate::tools::shown_calls(s, flat_c.id);
             let has_err = crate::tools::execute_has_error(&flat_c);
             let call_rows = if valid_calls > 0 { valid_calls.min(limit) } else { usize::from(has_err) };
-            let out_h = if has_err || after_changes {
+            let out_h = if has_err || after_changes || !crate::tools::has_script_output(&flat_c) {
                 0.0
+            } else if !crate::tools::is_execute_output_open(s, flat_c.id) {
+                20.0
             } else {
-                let prefix = crate::tools::flat_output_prefix(&flat_c, 4096);
-                if prefix.is_empty() {
-                    0.0
+                let raw_len = crate::tools::output_len(&flat_c);
+                if raw_len > crate::tools::LOG_INLINE {
+                    120.0
                 } else {
-                    crate::tools::script::estimate_flat_output_row(
-                        s,
-                        flat_c.id,
-                        &prefix,
-                        crate::tools::output(&flat_c).len(),
-                    )
+                    let prefix = crate::tools::flat_output_prefix(&flat_c, 4096);
+                    crate::tools::script::estimate_flat_output_row(s, flat_c.id, &prefix, raw_len)
                 }
             };
             call_rows as f32 * CALL_H + out_h
@@ -224,13 +228,13 @@ fn tool_body_height<S: TimelineHost>(
             (crate::tools::script::estimate_file_calls_height(s, cx.session, &[*c]) - ROW_MIN_H).max(0.0)
         }
         "websearch" => {
-            let out = crate::tools::output(c);
-            if out.len() > 8192 {
-                let slice = &out[..out.floor_char_boundary(out.len().min(2048))];
+            if crate::tools::output_len(c) > 8192 {
+                let slice = crate::tools::output_prefix(c, 2048);
                 return (slice.lines().take(6).count().max(1) as f32 * 20.0).min(116.0);
             }
+            let out = crate::tools::output(c);
             let mut seen: Vec<&str> = Vec::new();
-            for r in crate::tools::plain::urls(out) {
+            for r in crate::tools::plain::urls(&out) {
                 let u = &out[r];
                 if !seen.contains(&u) {
                     seen.push(u);
@@ -263,8 +267,7 @@ fn thought_run_height<S: TimelineHost>(s: &S, msg: &str, index: usize, steps: &[
     let mut body_h = 0.0f32;
     for st in steps.iter().take(16) {
         let Step::Thought { body, .. } = st else { continue };
-        let trimmed = body.trim_start();
-        if trimmed.trim_end().is_empty() {
+        if body.is_blank() {
             continue;
         }
         if non_empty > 0 {
@@ -274,6 +277,8 @@ fn thought_run_height<S: TimelineHost>(s: &S, msg: &str, index: usize, steps: &[
         if rem == 0 || body_h >= PROSE_MAX_H {
             break;
         }
+        let prefix = body.prefix(rem.saturating_add(64));
+        let trimmed = prefix.trim_start();
         let take = trimmed.floor_char_boundary(trimmed.len().min(rem));
         rem -= take;
         body_h += prose_height(&trimmed[..take], take, 110.0, 16.0);

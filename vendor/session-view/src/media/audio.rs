@@ -10,8 +10,8 @@ use opencode_kit::path::basename;
 use rune::{El, Player, TextStyle, Tx, el, icon, row, text};
 
 use super::{
-    ClipFace, ClipSlots, PAUSE_ICON, PLAY_ICON, failed_clip_button, format_clock,
-    inline_play_pill, parse::middle_truncate, toggle_player,
+    ClipFace, ClipKind, ClipSlots, PAUSE_ICON, PLAY_ICON, ReplyMediaLoad, failed_clip_button,
+    format_clock, inline_play_pill, parse::middle_truncate, toggle_player,
 };
 use crate::TimelineHost;
 use crate::focus::FocusExt as _;
@@ -64,6 +64,14 @@ impl AudioClips {
         self.slots.pause_prefix(session, key_prefix, |c| &c.player);
     }
 
+    pub(crate) fn finish_loading(&self, key: &super::ClipKey, token: u64, href: String, source: Option<String>) -> bool {
+        self.slots.finish_loading(key, token, href, source)
+    }
+
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.slots.any_active(|c| c.player.is_playing())
+    }
+
     pub(crate) fn poll(&self, active: Option<&str>, tx: &mut Tx) -> bool {
         self.slots.poll_slots(active, |c| &c.player, |is_active, c| {
             if is_active && c.player.is_playing() {
@@ -86,7 +94,7 @@ impl AudioClips {
         folder_hint: Option<&str>,
         lookup: bool,
     ) -> El {
-        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, |player| AudioClip {
+        let (key, resolved) = self.slots.resolve_player(s, session, gallery_key, index, path, ClipKind::Audio, |player| AudioClip {
             player,
             reported: Cell::default(),
         });
@@ -168,6 +176,7 @@ impl AudioClips {
                 );
         }
 
+        let loading = self.slots.is_loading(&key, path);
         let play = opencode_i18n::t!("lab.play");
         let shown_path = middle_truncate(display_path, 56);
         let click_path = path.to_owned();
@@ -182,11 +191,23 @@ impl AudioClips {
             &PLAY_ICON,
             name,
             shown_path,
+            loading,
         )
         .on_press(move |s: &mut S, tx: &mut Tx| {
-            if let Some(verified) = s.load_reply_media(&key.0, &click_path, click_folder.as_deref(), lookup, tx) {
-                s.media_store_mut().audio.slots.activate(key.clone(), click_path.clone(), verified);
-                tx.instant();
+            let Some(token) = s.media_store_mut().audio.slots.begin_loading(key.clone(), click_path.clone()) else {
+                tx.live_only();
+                return;
+            };
+            match s.load_reply_media(ClipKind::Audio, &key, token, &click_path, click_folder.as_deref(), lookup, tx) {
+                ReplyMediaLoad::Ready(verified) => {
+                    s.media_store_mut().audio.slots.finish_loading(&key, token, click_path.clone(), Some(verified));
+                    tx.instant();
+                }
+                ReplyMediaLoad::Pending => tx.instant(),
+                ReplyMediaLoad::Failed => {
+                    s.media_store_mut().audio.slots.finish_loading(&key, token, click_path.clone(), None);
+                    tx.instant();
+                }
             }
         })
     }

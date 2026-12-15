@@ -121,11 +121,17 @@ fn folded() -> Case {
 /// words it shows.
 pub fn find(body: &str, query: &str) -> Vec<Vec<Range<usize>>> {
     let case = folded();
-    let Some(segs) = split(body, false) else { return markdown::find(body, query, case) };
+    let Some(segs) = split(body, false) else {
+        return markdown::find_with(body, query, case, crate::style::REPLY_DIALECT);
+    };
     let mut out = Vec::new();
     for seg in segs {
         match seg {
-            Seg::Md(r) => out.extend(markdown::find(&body[r.clone()], query, case).into_iter().map(|m| shift(m, r.start))),
+            Seg::Md(r) => out.extend(
+                markdown::find_with(&body[r.clone()], query, case, crate::style::REPLY_DIALECT)
+                    .into_iter()
+                    .map(|m| shift(m, r.start)),
+            ),
             Seg::Ui { src_at, nodes, .. } => {
                 for (at, piece) in inline::pieces(body, src_at, &nodes) {
                     out.extend(inline::find(piece, query).into_iter().map(|m| shift(m, at)));
@@ -158,7 +164,7 @@ pub(crate) fn hits_in(hits: Hits<'_>, r: &Range<usize>) -> Vec<(usize, Vec<Range
 /// `chips` are its session chips' tooltips (`session_chips::tips`); `links` its code naming
 /// files (`TimelineHost::code_links`).
 #[allow(clippy::too_many_arguments)]
-pub fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: f32, streaming: bool, hits: Hits<'_>, chips: &[(String, String)], links: Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>>) -> Option<El> {
+pub fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src: &str, fade: impl FnOnce() -> f32, streaming: bool, hits: Hits<'_>, chips: &[(String, String)], links: Option<std::rc::Rc<std::collections::HashMap<String, Option<String>>>>) -> Option<El> {
     // Reject replies without a real `ui` outline before querying `code_block_lang("ui")`, which
     // wakes dormant `rune-ui` via `want_now` on the host (matches `timeline/row_build.rs:107`).
     if !may_have_ui(src, streaming) {
@@ -169,7 +175,9 @@ pub fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src:
     if !s.code_block_lang("ui") {
         return None;
     }
+    let fade = fade();
     let width = width(s);
+    let animate = crate::style::streaming_motion(s);
     let mut root: Option<El> = None;
     let mut below = 0.0f32;
     let count = segs.len();
@@ -179,8 +187,12 @@ pub fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src:
                 let marks = hits_in(hits, &r).into_iter().map(|(i, m, on)| (m, markdown_mark(p, i, on))).collect();
                 let seg_scope = format!("{row_key}-md-{}", r.start);
                 let seg_live = streaming && i + 1 == count;
-                let seg_fade = if !streaming || seg_live { fade } else { 0.0 };
-                let el = crate::style::markdown_styled_wrap::<S, _>(p, &src[r.clone()], seg_fade, seg_live, markdown_style(p, p.text, width), marks, crate::copied::current(s), Some(crate::images::md_media(s, session)), chips, None, links.clone(), crate::style::CodeWrap::of(s, &seg_scope));
+                let seg_fade = if animate && (!streaming || seg_live) { fade } else { 0.0 };
+                let el = crate::style::markdown_styled_wrap_scanned::<S, _>(
+                    p, &src[r.clone()], seg_fade, seg_live, animate, markdown_style(p, p.text, width), marks,
+                    crate::copied::current(s), None, || Some(crate::images::md_media(s, session)), chips, None,
+                    links.clone(), crate::style::CodeWrap::of(s, &seg_scope), None, None,
+                );
                 // The first run is the root and keeps its blocks' keys from before any fence.
                 let el = if i == 0 { el } else { el.key(format!("md-{}", r.start)) };
                 (el, md_edges(&src[r]))
@@ -188,7 +200,7 @@ pub fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src:
             Seg::Ui { at, src_at, line, nodes, code, open } => {
                 let marks: Vec<inline::Mark> = hits_in(hits, &at).into_iter().map(|(i, m, on)| (i, shift(m, at.start), on)).collect();
                 let lines: Vec<(usize, u64)> = nodes_lines(&nodes);
-                let ui_fade = if !streaming || (open && i + 1 == count) { fade } else { 0.0 };
+                let ui_fade = if animate && (!streaming || (open && i + 1 == count)) { fade } else { 0.0 };
                 let ver = (lines, src_at, width.to_bits(), ui_fade.to_bits(), p.dark, (p.theme, p.generation, opencode_ui::readability::stamp()), &marks);
                 let version = {
                     use std::hash::{Hash, Hasher};
@@ -201,7 +213,7 @@ pub fn reply<S: TimelineHost>(s: &S, p: &Pal, session: &str, row_key: &str, src:
                 let outline = s.code_block(p, "ui", &format!("outline-{line}"), &src[code], streaming && open, version, outline).unwrap_or_else(|| markdown_styled::<S, _>(p, &src[at.clone()], ui_fade, false, markdown_style(p, p.text, width), Vec::<(Vec<Range<usize>>, rune_kit::Highlight)>::new(), crate::copied::current(s), None, chips, None, links.clone()));
                 // A pane that gains a sibling while it streams springs to its new width.
                 let slot = col().key(format!("ui-{line}")).w_full();
-                let slot = if streaming && open { slot.animate_layout() } else { slot };
+                let slot = if animate && streaming && open { slot.animate_layout() } else { slot };
                 (slot.child(outline), UI_EDGES)
             }
         };
@@ -249,7 +261,7 @@ fn md_edges(src: &str) -> (f32, f32) {
         Some(Block::Image { .. }) => (24.0, 24.0),
         Some(Block::Para(_)) | None => (0.0, 12.0),
     };
-    let blocks = markdown::parse_cached(src);
+    let blocks = markdown::parse_cached_with(src, crate::style::REPLY_DIALECT);
     (edge(blocks.first()).0, edge(blocks.last()).1)
 }
 
@@ -278,12 +290,12 @@ fn pane_inner_bits(r: [f32; 4]) -> u32 {
 /// wide-table bleed modes (`TableWidth::BleedRight`, `TableWidth::BleedSymmetric`).
 pub(crate) fn pane_width<S: TimelineHost>(s: &S) -> f32 {
     let col_w = crate::style::content_w().max(0.0);
-    let bits = match s.timeline_frame() {
+    let bits = rune::memo::layout_with("timeline-area", pane_inner_bits).or_else(|| match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, pane_inner_bits),
         None => s.active_session_id().and_then(|id| {
             rune::memo::layout_with(&format!("scroll-{id}"), pane_inner_bits)
         }),
-    };
+    });
     bits.map_or(col_w, f32::from_bits)
 }
 
@@ -303,24 +315,24 @@ pub(crate) fn column_frame_key<S: TimelineHost>(s: &S) -> Option<std::rc::Rc<str
 /// row memos. Layout rects are in the zoomed shell's points already.
 pub fn width<S: TimelineHost>(s: &S) -> f32 {
     let max_w = crate::style::content_w();
-    let bits = match s.timeline_frame() {
+    let bits = rune::memo::layout_with("timeline-area", clamped_column_bits).or_else(|| match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, clamped_column_bits),
         None => s.active_session_id().and_then(|id| {
             rune::memo::layout_with(&format!("scroll-{id}"), clamped_column_bits)
         }),
-    };
+    });
     bits.map_or(max_w, f32::from_bits)
 }
 
 /// Like [`width`], floor-bucketed to [`DIAGRAM_STEP`] below `content_w` for Mermaid diagram sizing.
 pub fn diagram_width<S: TimelineHost>(s: &S) -> f32 {
     let max_w = crate::style::content_w();
-    let bits = match s.timeline_frame() {
+    let bits = rune::memo::layout_with("timeline-area", bucketed_diagram_bits).or_else(|| match s.timeline_frame() {
         Some(frame) => rune::memo::layout_with(frame, bucketed_diagram_bits),
         None => s.active_session_id().and_then(|id| {
             rune::memo::layout_with(&format!("scroll-{id}"), bucketed_diagram_bits)
         }),
-    };
+    });
     bits.map_or(max_w, f32::from_bits)
 }
 

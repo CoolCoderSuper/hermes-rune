@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::Path;
 
 use opencode_kit::model::{
-    Assistant, Attachment, Message, Part, ToolPayload, ToolStatus, Transcript, base64_decode,
-    set_user_created, set_user_files,
+    Assistant, Attachment, Message, Part, ProseText, ToolPayload, ToolStatus, Transcript,
+    base64_decode, set_user_created, set_user_files,
 };
 use serde_json::{Value, json};
 
@@ -291,7 +291,7 @@ pub fn current_input(pending: &[Value], generation: Option<u64>) -> Option<Strin
 }
 
 // Steering messages belong to the current turn, even though both use Message::User.
-fn turn_input<'a>(session: &str, message: &'a Message) -> Option<&'a str> {
+fn turn_input<'a>(session: &str, message: &'a Message) -> Option<&'a ProseText> {
     let Message::User { id, text } = message else {
         return None;
     };
@@ -315,7 +315,7 @@ pub fn contains_current_input(talk: &Transcript, pending: &Value, generation: Op
         .iter()
         .rev()
         .find_map(|message| turn_input(&talk.session, message))
-        == Some(input.as_str())
+        .is_some_and(|text| text.eq_str(&input))
 }
 
 pub fn stream_user(talk: &mut Transcript, value: String, now: i64) {
@@ -334,14 +334,17 @@ pub fn complete(talk: &mut Transcript, data: &Value, now: i64) {
     let final_text = message_text(&data["text"]);
     if !final_text.is_empty() && data["response_reused"] != true {
         let reply = assistant(talk, now);
+        let part = Part::Text {
+            text: final_text.into(),
+        };
         if let Some(index) = reply
             .parts
             .iter()
             .rposition(|part| matches!(part, Part::Text { .. }))
         {
-            reply.parts.set(index, Part::Text { text: final_text });
+            reply.parts.set(index, part);
         } else {
-            reply.parts.push(Part::Text { text: final_text });
+            reply.parts.push(part);
         }
     }
     finish(talk, now);
@@ -375,7 +378,10 @@ fn push_user(talk: &mut Transcript, value: String, steering: bool, at: i64) {
     let kind = if steering { "steer" } else { "user" };
     let id = format!("{}-{kind}-{}", talk.session, talk.messages.len());
     set_user_created(&id, at);
-    talk.messages.push(Message::User { id, text: value });
+    talk.messages.push(Message::User {
+        id,
+        text: value.into(),
+    });
 }
 
 pub fn finish(talk: &mut Transcript, now: i64) {
@@ -565,7 +571,7 @@ fn update_tool(
                 .as_str()
                 .map_or_else(|| output.to_string(), str::to_owned)
         })
-        .or_else(|| old.and_then(|tool| tool.payload.output(&tool.status).map(str::to_owned)));
+        .or_else(|| old.and_then(|tool| tool.payload.output(&tool.status).map(Cow::into_owned)));
     let part = Part::tool(
         id,
         title,

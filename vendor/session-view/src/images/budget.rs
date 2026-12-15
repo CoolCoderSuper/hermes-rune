@@ -26,6 +26,8 @@
 //!   false`), then (for active pixels only) `Active` peers' non-recent-frame entries oldest-first
 //!   (`protect_frame = true`), then their own local residual off-screen entries.
 
+mod store;
+
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::{Rc, Weak};
@@ -34,33 +36,65 @@ use std::sync::{Arc, Mutex};
 use opencode_kit::model::Attachment;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use super::cache::{self, RefSlot, shrink_store_tables};
+use super::cache::RefSlot;
 use super::markdown::MdStore;
-use super::{Dragged, Fetched, InlineEntry, Viewing};
+use super::{Dragged, Fetched, InlineEntry, MediaGarbage, Viewing};
 
 /// Global decoded CPU pixel ceiling (inline + `media:` refs) across all live `MediaStore`s while
-/// active. Keeps single-server `PIXEL_BUDGET` (`12 MiB`) unconstrained and avoids two active
-/// windows thrashing each other while bounding 4+ servers.
+/// active. Keeps single-server `PIXEL_BUDGET` (`12 MiB` native / `6 MiB` wasm32) unconstrained
+/// and avoids two active windows thrashing each other while bounding 4+ servers.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const GLOBAL_PIXEL_BUDGET: usize = 20 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_PIXEL_BUDGET: usize = 6 << 20;
 /// Global decoded CPU pixel ceiling enforced across `self` and `Parked` peers on tab switch.
-pub(super) const GLOBAL_TAB_SWITCH_PIXEL_BUDGET: usize = 8 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const GLOBAL_TAB_SWITCH_PIXEL_BUDGET: usize = 2 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_TAB_SWITCH_PIXEL_BUDGET: usize = 1 << 20;
 /// Global decoded CPU pixel ceiling enforced against the caller and `Parked` peers on idle rest
 /// and active-server quiet maintenance.
-pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 1 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_REST_PIXEL_BUDGET: usize = 512 << 10;
 /// Global encoded `media:` ref byte ceiling while active (hard across `Parked` peers; soft
 /// across simultaneously `Active` windows so another window's live bytes are never dropped).
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 24 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_REF_BYTES_BUDGET: usize = 6 << 20;
 /// Global encoded `media:` ref byte ceiling enforced against the caller and `Parked` peers on rest.
-pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 1536 << 10;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_REST_REF_BYTES_BUDGET: usize = 1 << 20;
 /// Global decoded markdown CPU pixel ceiling across all live `MdStore`s while active.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const GLOBAL_MD_PIXEL_BUDGET: usize = 16 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_MD_PIXEL_BUDGET: usize = 4 << 20;
+/// Global decoded markdown CPU pixel ceiling enforced across `self` and `Parked` peers on tab switch.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const GLOBAL_MD_TAB_SWITCH_PIXEL_BUDGET: usize = 2 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_MD_TAB_SWITCH_PIXEL_BUDGET: usize = 1 << 20;
 /// Global decoded markdown CPU pixel ceiling enforced against the caller and `Parked` peers on rest.
-pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 1 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_MD_REST_PIXEL_BUDGET: usize = 512 << 10;
 /// Global encoded markdown byte ceiling while active (hard across `Parked` peers; soft across
 /// simultaneously `Active` windows so memoized `TurnText` rows keep live bytes).
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const GLOBAL_MD_BYTES_BUDGET: usize = 24 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_MD_BYTES_BUDGET: usize = 6 << 20;
 /// Global encoded markdown byte ceiling enforced against the caller and `Parked` peers on rest.
-pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 1536 << 10;
+#[cfg(target_arch = "wasm32")]
+pub(super) const GLOBAL_MD_REST_BYTES_BUDGET: usize = 1 << 20;
 
 /// Decoded CPU pixel floor for a parked server store (`0`: drop re-decodable RGBA8 tiles while keeping encoded bytes).
 pub(super) const PARKED_PIXEL_BUDGET: usize = 0;
@@ -69,18 +103,100 @@ pub(super) const PARKED_REF_BYTES_BUDGET: usize = 1 << 20;
 /// Decoded markdown pixel floor for a parked server store (`0`: drop re-decodable RGBA8 tiles while keeping encoded bytes).
 pub(super) const MD_PARKED_PIXEL_BUDGET: usize = 0;
 /// Warm encoded markdown byte floor kept by a parked server store.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MD_PARKED_BYTES_BUDGET: usize = 4 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const MD_PARKED_BYTES_BUDGET: usize = 1 << 20;
 /// Maximum decoded CPU pixel bytes kept in `MdStore` (recent-frame images are always pinned).
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MD_PIXEL_BUDGET: usize = 16 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const MD_PIXEL_BUDGET: usize = 4 << 20;
+/// Tight decoded markdown pixel ceiling kept across tab switches (`trim_tab_switch`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MD_TAB_SWITCH_PIXEL_BUDGET: usize = 1 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const MD_TAB_SWITCH_PIXEL_BUDGET: usize = 512 << 10;
 /// Tighter decoded pixel budget kept when resting (recent-frame images remain pinned).
-pub(super) const MD_REST_PIXEL_BUDGET: usize = 4 << 20;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MD_REST_PIXEL_BUDGET: usize = 1 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const MD_REST_PIXEL_BUDGET: usize = 512 << 10;
 /// Maximum encoded bytes kept in `MdStore` across `Decoding` and `Held` slots while active.
 /// Every `Source` is either `File` or public HTTP(S) `Web` (`image_source` rejects `data:` URIs),
 /// so evicted offscreen bytes cleanly refetch on scroll-back or lightbox `full_load`.
+#[cfg(not(target_arch = "wasm32"))]
 pub(super) const MD_BYTES_BUDGET: usize = 24 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const MD_BYTES_BUDGET: usize = 6 << 20;
 /// Tighter encoded bytes kept in `MdStore` at idle rest (`trim_rest`, keeping recent-frame and
-/// open lightbox entries pinned) and on 0-tab/parked servers (`MdStore::rest`).
-pub(super) const MD_REST_BYTES_BUDGET: usize = 4 << 20;
+/// open lightbox entries pinned), on tab switch, and on 0-tab/parked servers (`MdStore::rest`).
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MD_REST_BYTES_BUDGET: usize = 1536 << 10;
+#[cfg(target_arch = "wasm32")]
+pub(super) const MD_REST_BYTES_BUDGET: usize = 1 << 20;
+/// Tight compressed `media:` ref byte ceiling kept for the active session on `wasm32` hidden
+/// rest (all decoded pixels drop to `0 B` via `RefSlot::Decoded -> RefSlot::Held`, non-active
+/// sessions' refetchable refs drop immediately, and active-session refs stay within `1 MiB`).
+#[cfg(target_arch = "wasm32")]
+pub(super) const HIDDEN_REF_BYTES_BUDGET: usize = 1 << 20;
+/// Tight compressed markdown image byte ceiling kept for the active server on `wasm32` hidden
+/// rest (`0 B` decoded pixels; `0 B` encoded bytes on parked or no-surface servers).
+#[cfg(target_arch = "wasm32")]
+pub(super) const HIDDEN_MD_BYTES_BUDGET: usize = 1 << 20;
+
+/// Explicit visibility state machine for `wasm32` media stores.
+///
+/// While `Hidden`, view queries short-circuit without decoding pixels or spawning HTTP refetches
+/// (preventing Rune's post-`on_visibility(false)` `commit_dom_frame` from repopulating caches),
+/// and late async fetches drop cleanly without decoding or bypassing the hidden byte cap.
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum VisibilityMode {
+    #[default]
+    Visible,
+    Hidden,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisibilityEvent {
+    Hide,
+    Show,
+}
+
+#[cfg(target_arch = "wasm32")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum VisibilityEffect {
+    None,
+    /// Transitioned `Hidden -> Visible`: caller must bump revisions and invalidate views.
+    Resumed,
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) fn step_visibility(state: &mut VisibilityMode, event: VisibilityEvent) -> VisibilityEffect {
+    match (*state, event) {
+        (_, VisibilityEvent::Hide) => {
+            *state = VisibilityMode::Hidden;
+            VisibilityEffect::None
+        }
+        (VisibilityMode::Hidden, VisibilityEvent::Show) => {
+            *state = VisibilityMode::Visible;
+            VisibilityEffect::Resumed
+        }
+        (VisibilityMode::Visible, VisibilityEvent::Show) => VisibilityEffect::None,
+    }
+}
+
+/// Independent LRU allowance for GPU reload sources in each thumbnail cache. Charge
+/// at least one handle's share even for tiny files, so both bytes and count are bounded
+/// after upload (and while a decode is pending). Never report this as heap or pixel use.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const RELOAD_BYTES: usize = 24 << 20;
+#[cfg(target_arch = "wasm32")]
+pub(super) const RELOAD_BYTES: usize = 6 << 20;
+pub(super) const RELOAD_MIN_CHARGE: usize = RELOAD_BYTES / 256;
+
 /// Cap on cached `Slot::Failed` records (e.g. dead favicons / missing paths).
 pub(super) const MD_MAX_FAILED_ENTRIES: usize = 256;
 
@@ -185,7 +301,7 @@ impl<'a> ViewingPin<'a> {
         match viewing.map(|v| &v.dragged) {
             Some(Dragged::File(f)) => match f.media.as_deref() {
                 Some(hash) => Self::Ref(hash),
-                None if !f.bytes.is_empty() => Self::Inline((f.bytes.as_ptr() as usize, f.bytes.len())),
+                None if !f.bytes.is_empty() => Self::Inline((f.bytes.as_ptr().addr(), f.bytes.len())),
                 None => Self::None,
             },
             Some(Dragged::Markdown { directory, src }) => Self::Markdown { directory: directory.as_deref(), src: src.as_str() },
@@ -196,25 +312,24 @@ impl<'a> ViewingPin<'a> {
     fn pin(self) -> Pin<'a> {
         match self { Self::Inline(k) => Pin::Inline(k), Self::Ref(r) => Pin::Ref(r), Self::None | Self::Markdown { .. } => Pin::None }
     }
-    fn md(self) -> Option<(Option<&'a str>, &'a str)> { match self { Self::Markdown { directory, src } => Some((directory, src)), _ => None } }
+    pub(in crate::images) fn md(self) -> Option<(Option<&'a str>, &'a str)> { match self { Self::Markdown { directory, src } => Some((directory, src)), _ => None } }
 
     fn with_attachments(self, attachments: &'a [Attachment]) -> Pin<'a> {
-        if attachments.is_empty() { return self.pin(); }
-        self.set(attachments, None)
+        self.set(attachments, None, None)
     }
 
     fn with_attachments_and_refs(self, attachments: &'a [Attachment], ref_hashes: &'a HashSet<String>) -> Pin<'a> {
-        if attachments.is_empty() && ref_hashes.is_empty() { return self.pin(); }
-        self.set(attachments, (!ref_hashes.is_empty()).then_some(ref_hashes))
+        self.set(attachments, (!ref_hashes.is_empty()).then_some(ref_hashes), None)
     }
 
-    fn set(self, attachments: &'a [Attachment], ref_hashes: Option<&'a HashSet<String>>) -> Pin<'a> {
+    pub(super) fn set(self, attachments: &'a [Attachment], ref_hashes: Option<&'a HashSet<String>>, inline_keys: Option<&'a HashSet<(usize, usize)>>) -> Pin<'a> {
+        if attachments.is_empty() && ref_hashes.is_none() && inline_keys.is_none() { return self.pin(); }
         let (inline, ref_hash) = match self {
             Self::Inline(k) => (Some(k), None),
             Self::Ref(r) => (None, Some(r)),
             Self::None | Self::Markdown { .. } => (None, None),
         };
-        Pin::Set { inline, ref_hash, attachments, ref_hashes, inline_keys: None }
+        Pin::Set { inline, ref_hash, attachments, ref_hashes, inline_keys }
     }
 }
 
@@ -240,7 +355,7 @@ impl Pin<'_> {
             Self::Set { inline, attachments, inline_keys, .. } => {
                 inline == Some(key)
                     || inline_keys.is_some_and(|keys| keys.contains(&key))
-                    || attachments.iter().any(|f| f.media.is_none() && (f.bytes.as_ptr() as usize, f.bytes.len()) == key)
+                    || attachments.iter().any(|f| f.media.is_none() && (f.bytes.as_ptr().addr(), f.bytes.len()) == key)
             }
             Self::None | Self::Ref(_) => false,
         }
@@ -259,8 +374,6 @@ impl Pin<'_> {
     }
 }
 
-use super::{MediaGarbage, drop_media_garbage};
-
 /// Which peer stores may be trimmed when enforcing a global ceiling.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PeerScope {
@@ -275,6 +388,8 @@ pub(super) enum PeerScope {
 pub(super) struct StoreSlot {
     pub(super) id: u64,
     pub(super) clock: ResidencyClock,
+    #[cfg(target_arch = "wasm32")]
+    pub(super) visibility: Cell<VisibilityMode>,
     /// Whether this store's `Media` fetcher is wired so evicted `media:` refs can be refetched.
     /// Offline fixtures (`fixture_media`) stay `false` and are never evicted locally or as peers.
     pub(super) can_refetch: Cell<bool>,
@@ -284,263 +399,6 @@ pub(super) struct StoreSlot {
     pub(super) shas: RefCell<FxHashMap<rune::ImageId, String>>,
     pub(super) media_state: Arc<Mutex<FxHashMap<String, Fetched>>>,
     pub(super) markdown: Rc<MdStore>,
-}
-
-impl StoreSlot {
-    pub(super) fn new(media_state: Arc<Mutex<FxHashMap<String, Fetched>>>, markdown: Rc<MdStore>) -> Rc<Self> {
-        let slot = Rc::new(Self {
-            id: next_store_id(),
-            clock: ResidencyClock::default(),
-            can_refetch: Cell::new(false),
-            images: RefCell::default(),
-            refs: RefCell::default(),
-            ref_sizes: RefCell::default(),
-            shas: RefCell::default(),
-            media_state,
-            markdown,
-        });
-        register(&slot);
-        slot
-    }
-
-    fn is_parked(&self) -> bool { self.clock.is_parked() }
-    fn sort_key(&self) -> (bool, u64) { (!self.is_parked(), self.clock.last_active().max(self.markdown.last_active())) }
-    fn pixel_bytes(&self) -> usize {
-        let (Ok(images), Ok(refs)) = (self.images.try_borrow(), self.refs.try_borrow()) else { return 0 };
-        cache::pixel_bytes(&images, &refs)
-    }
-    fn ref_bytes(&self) -> usize { self.refs.try_borrow().map_or(0, |r| cache::ref_bytes(&r)) }
-
-    fn sync_demoted(&self, demoted: Vec<(String, Arc<[u8]>)>) {
-        if demoted.is_empty() { return; }
-        let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
-        for (hash, bytes) in demoted { state.insert(hash, Fetched::Ready(bytes)); }
-    }
-
-    fn sync_dropped(&self, dropped: Vec<String>, shrink: bool, garbage: &mut MediaGarbage) {
-        if dropped.is_empty() { return; }
-        let mut state = self.media_state.lock().unwrap_or_else(|e| e.into_inner());
-        for hash in dropped {
-            if let Some(old) = state.remove(&hash) { garbage.fetched.push(old); }
-        }
-        if shrink { cache::shrink_map(&mut state, 16); }
-    }
-
-    fn run_local_pixels(&self, limit: usize, pin: Pin<'_>, cur_frame: Option<u64>, garbage: &mut MediaGarbage) -> usize {
-        let (mut images, mut refs) = (self.images.borrow_mut(), self.refs.borrow_mut());
-        let demoted = cache::evict_pixels(&mut images, &mut refs, limit, pin, cur_frame, garbage);
-        let after = cache::pixel_bytes(&images, &refs);
-        drop((images, refs));
-        self.sync_demoted(demoted);
-        after
-    }
-
-    fn run_local_ref_bytes(&self, limit: usize, pin: Pin<'_>, cur_frame: Option<u64>, garbage: &mut MediaGarbage) -> usize {
-        let mut refs = self.refs.borrow_mut();
-        let dropped = cache::evict_ref_bytes(&mut refs, limit, pin, cur_frame, garbage);
-        let after = cache::ref_bytes(&refs);
-        drop(refs);
-        self.sync_dropped(dropped, false, garbage);
-        after
-    }
-
-    fn evict_metric(&self, metric: Metric, local_budget: usize, global_budget: usize, pin: Pin<'_>, protect_frame: bool, garbage: &mut MediaGarbage) {
-        if matches!(metric, Metric::RefBytes) && !self.can_refetch.get() { return; }
-        let cur_frame = protect_frame.then(|| self.clock.protect_frame()).flatten();
-        let trim_self = |limit: usize, g: &mut MediaGarbage| match metric {
-            Metric::Pixels(_) => self.run_local_pixels(limit, pin, cur_frame, g),
-            Metric::RefBytes => self.run_local_ref_bytes(limit, pin, cur_frame, g),
-        };
-        let self_used = trim_self(local_budget, garbage);
-        let excess = metric_excess(metric, self.id, self_used, global_budget);
-        if excess == 0 { return; }
-        if self.is_parked() {
-            // Parked caller yields its own warm bytes FIRST (never evicts an incoming server or Active peer).
-            let after = trim_self(self_used.saturating_sub(excess), garbage);
-            let rem = excess.saturating_sub(self_used.saturating_sub(after));
-            if rem > 0 { let _ = trim_metric_peers(metric.parked_only(), self.id, rem, garbage); }
-            return;
-        }
-        let rem = trim_metric_peers(metric, self.id, excess, garbage);
-        if rem > 0 { let _ = trim_self(self_used.saturating_sub(rem), garbage); }
-    }
-
-    pub(super) fn evict_local_and_global_pixels(&self, local_budget: usize, global_budget: usize, pin: Pin<'_>, protect_frame: bool, peer_scope: PeerScope, garbage: &mut MediaGarbage) {
-        self.evict_metric(Metric::Pixels(peer_scope), local_budget, global_budget, pin, protect_frame, garbage);
-    }
-
-    pub(super) fn evict_local_and_global_ref_bytes(&self, local_budget: usize, global_budget: usize, pin: Pin<'_>, protect_frame: bool, garbage: &mut MediaGarbage) {
-        self.evict_metric(Metric::RefBytes, local_budget, global_budget, pin, protect_frame, garbage);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn trim_with_budgets(
-        &self, media: &cache::Media, pins: (Pin<'_>, Pin<'_>), md_pin: Option<(Option<&str>, &str)>,
-        px: (usize, usize), refs: (usize, usize), md: MdTrim,
-        protect_frame: bool, scope: PeerScope, floor: usize, mut garbage: MediaGarbage,
-    ) {
-        cache::prune_orphan_inline(&mut self.images.borrow_mut(), &self.refs.borrow(), &media.state, &mut garbage);
-        self.evict_local_and_global_pixels(px.0, px.1, pins.0, protect_frame, scope, &mut garbage);
-        self.evict_local_and_global_ref_bytes(refs.0, refs.1, pins.1, protect_frame, &mut garbage);
-        media.prune_orphaned_ready(&self.refs.borrow(), pins.1, &mut garbage);
-        match md {
-            MdTrim::Active(mp, mb, gp) => self.markdown.trim(mp, mb, gp, md_pin, scope),
-            MdTrim::Rest => self.markdown.trim_rest(md_pin),
-            MdTrim::Pixels(mp, gp) => self.markdown.trim_pixels(mp, gp, md_pin, protect_frame, scope),
-        }
-        self.shrink_tables(floor);
-        drop_media_garbage(garbage);
-    }
-
-    pub(super) fn trim_active(&self, media: &cache::Media, viewing: ViewingPin<'_>) {
-        if self.is_parked() { self.trim_parked(media); return; }
-        let p = viewing.pin();
-        self.trim_with_budgets(
-            media, (p, p), viewing.md(),
-            (cache::PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET), (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
-            MdTrim::Active(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET),
-            true, PeerScope::ParkedThenActive, 16, MediaGarbage::default(),
-        );
-    }
-
-    pub(super) fn trim_rest(&self, media: &cache::Media, viewing: ViewingPin<'_>) {
-        // Rest ceilings apply only to `self` and `Parked` peers — never trim an `Active` peer.
-        let p = viewing.pin();
-        self.trim_with_budgets(
-            media, (p, p), viewing.md(),
-            (cache::REST_PIXEL_BUDGET, GLOBAL_REST_PIXEL_BUDGET), (cache::REST_REF_BYTES_BUDGET, GLOBAL_REST_REF_BYTES_BUDGET),
-            MdTrim::Rest, true, PeerScope::ParkedOnly, 0, MediaGarbage::default(),
-        );
-    }
-
-    /// Whether `trim_on_tab_switch` can evict local pixels/`ref_bytes` or prune `Fetched::Ready`.
-    pub(super) fn needs_tab_switch_pins(&self, media: &cache::Media) -> bool {
-        if self.is_parked() { return false; }
-        let px = self.pixel_bytes();
-        if px > cache::TAB_SWITCH_PIXEL_BUDGET
-            || (px > 0 && metric_excess(Metric::Pixels(PeerScope::ParkedOnly), self.id, px, GLOBAL_TAB_SWITCH_PIXEL_BUDGET) > 0)
-        { return true; }
-        if self.can_refetch.get() {
-            let rb = self.ref_bytes();
-            if rb > cache::REF_BYTES_BUDGET || metric_excess(Metric::RefBytes, self.id, rb, GLOBAL_REF_BYTES_BUDGET) > 0 { return true; }
-        }
-        media.has_ready()
-    }
-
-    /// Tab-switch cleanup: drains parked peer pixels to `0` and dehydrates departing-tab decoded
-    /// pixels down to `TAB_SWITCH_PIXEL_BUDGET` / `GLOBAL_TAB_SWITCH_PIXEL_BUDGET` with
-    /// `protect_frame = false` while `pin` keeps the incoming tab's warm tiles untouched.
-    pub(super) fn trim_on_tab_switch(&self, media: &cache::Media, pin: Pin<'_>) {
-        if self.is_parked() { self.trim_parked(media); return; }
-        let mut garbage = MediaGarbage::default();
-        let _ = trim_metric_peers(Metric::Pixels(PeerScope::ParkedOnly), self.id, usize::MAX, &mut garbage);
-        self.trim_with_budgets(
-            media, (pin, pin), None,
-            (cache::TAB_SWITCH_PIXEL_BUDGET, GLOBAL_TAB_SWITCH_PIXEL_BUDGET), (cache::REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
-            MdTrim::Active(MD_PIXEL_BUDGET, MD_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET),
-            false, PeerScope::ParkedOnly, 16, garbage,
-        );
-    }
-
-    /// Quiet 5-minute maintenance: dehydrates cold decoded pixels down to rest pixel budgets and
-    /// evicts off-tab encoded `ref_bytes` down to `REST_REF_BYTES_BUDGET` while pinning every
-    /// visible tab's `active_ref_hashes`, open lightbox, composer queue, and offline fixtures.
-    pub(super) fn trim_maintenance(
-        &self, media: &cache::Media, viewing: ViewingPin<'_>, pinned: &[Attachment], active_ref_hashes: &HashSet<String>,
-    ) {
-        let (px_budget, md_budget, ref_budget) = if self.is_parked() {
-            (PARKED_PIXEL_BUDGET, MD_PARKED_PIXEL_BUDGET, PARKED_REF_BYTES_BUDGET)
-        } else {
-            (cache::REST_PIXEL_BUDGET, MD_REST_PIXEL_BUDGET, cache::REST_REF_BYTES_BUDGET)
-        };
-        self.trim_with_budgets(
-            media, (viewing.with_attachments(pinned), viewing.with_attachments_and_refs(pinned, active_ref_hashes)), viewing.md(),
-            (px_budget, GLOBAL_REST_PIXEL_BUDGET), (ref_budget, GLOBAL_REST_REF_BYTES_BUDGET),
-            MdTrim::Pixels(md_budget, GLOBAL_MD_REST_PIXEL_BUDGET),
-            true, PeerScope::ParkedOnly, 16, MediaGarbage::default(),
-        );
-    }
-
-    pub(super) fn rest_pixels(&self, media: &cache::Media) {
-        let mut garbage = MediaGarbage::default();
-        garbage.inlines.extend(self.images.borrow_mut().drain().map(|(_, e)| e));
-        self.shas.borrow_mut().clear();
-        let mut refs = self.refs.borrow_mut();
-        let mut state = media.state.lock().unwrap_or_else(|e| e.into_inner());
-        for (hash, slot) in refs.iter_mut() {
-            if let Some((_, image)) = slot.demote() {
-                garbage.images.push(image);
-                state.insert(hash.clone(), Fetched::Ready(slot.bytes().clone()));
-            }
-        }
-        drop((state, refs));
-        let ref_budget = if self.is_parked() { PARKED_REF_BYTES_BUDGET } else { cache::REST_REF_BYTES_BUDGET };
-        self.evict_local_and_global_ref_bytes(ref_budget, GLOBAL_REST_REF_BYTES_BUDGET, Pin::None, false, &mut garbage);
-        media.prune_orphaned_ready(&self.refs.borrow(), Pin::None, &mut garbage);
-        self.markdown.rest();
-        self.shrink_tables(0);
-        drop_media_garbage(garbage);
-    }
-
-    pub(super) fn trim_parked(&self, media: &cache::Media) {
-        self.trim_with_budgets(
-            media, (Pin::None, Pin::None), None,
-            (PARKED_PIXEL_BUDGET, GLOBAL_PIXEL_BUDGET), (PARKED_REF_BYTES_BUDGET, GLOBAL_REF_BYTES_BUDGET),
-            MdTrim::Active(MD_PARKED_PIXEL_BUDGET, MD_PARKED_BYTES_BUDGET, GLOBAL_MD_PIXEL_BUDGET),
-            false, PeerScope::ParkedOnly, 0, MediaGarbage::default(),
-        );
-    }
-
-    pub(super) fn shrink_tables(&self, floor: usize) {
-        shrink_store_tables(&mut self.images.borrow_mut(), &mut self.refs.borrow_mut(), &mut self.ref_sizes.borrow_mut(), &mut self.shas.borrow_mut(), floor);
-    }
-    fn active_ref_ceiling(&self) -> usize { if self.is_parked() { PARKED_REF_BYTES_BUDGET } else { cache::REST_REF_BYTES_BUDGET } }
-
-    fn evict_peer_pixels(&self, target: usize, garbage: &mut MediaGarbage) -> usize {
-        let (Ok(mut images), Ok(mut refs)) = (self.images.try_borrow_mut(), self.refs.try_borrow_mut()) else { return 0 };
-        let before = cache::pixel_bytes(&images, &refs);
-        if before <= target { return 0; }
-        let demoted = cache::evict_pixels(&mut images, &mut refs, target, Pin::None, self.clock.protect_frame(), garbage);
-        let after = cache::pixel_bytes(&images, &refs);
-        self.sync_demoted(demoted);
-        if self.is_parked()
-            && after < before
-            && let (Ok(mut ref_sizes), Ok(mut shas)) = (self.ref_sizes.try_borrow_mut(), self.shas.try_borrow_mut())
-        {
-            shrink_store_tables(&mut images, &mut refs, &mut ref_sizes, &mut shas, 0);
-        }
-        before.saturating_sub(after)
-    }
-
-    fn evict_peer_ref_bytes(&self, target: usize, garbage: &mut MediaGarbage) -> usize {
-        if !self.is_parked() || !self.can_refetch.get() { return 0; }
-        let Ok(mut refs) = self.refs.try_borrow_mut() else { return 0 };
-        let before = cache::ref_bytes(&refs);
-        if before <= target { return 0; }
-        let dropped = cache::evict_ref_bytes(&mut refs, target, Pin::None, None, garbage);
-        let after = cache::ref_bytes(&refs);
-        self.sync_dropped(dropped, true, garbage);
-        if after < before { cache::shrink_map(&mut refs, 0); }
-        before.saturating_sub(after)
-    }
-}
-
-impl super::MediaStore {
-    /// Total retained encoded `media:` ref bytes currently held in this store (`0` if contended).
-    pub fn ref_bytes(&self) -> usize { self.slot.ref_bytes() }
-    /// Whether refetchable `ref_bytes` exceed the 30 s active-sweep ceiling (`4 MiB` active / `1 MiB` parked).
-    pub fn exceeds_active_ref_ceiling(&self) -> bool { self.slot.can_refetch.get() && self.slot.ref_bytes() > self.slot.active_ref_ceiling() }
-    /// Refs-only active-sweep trim: evicts unpinned refetchable off-tab `ref_bytes` down to
-    /// `4 MiB` (active) / `1 MiB` (parked) with `protect_frame = true`, preserving active decoded pixels & markdown.
-    pub fn trim_active_ref_bytes(&self, pinned: &[Attachment], active_ref_hashes: &HashSet<String>) {
-        if !self.slot.can_refetch.get() { return; }
-        let ref_pin = self.viewing_pin().with_attachments_and_refs(pinned, active_ref_hashes);
-        let mut garbage = MediaGarbage::default();
-        self.slot.evict_local_and_global_ref_bytes(self.slot.active_ref_ceiling(), GLOBAL_REST_REF_BYTES_BUDGET, ref_pin, true, &mut garbage);
-        self.media.prune_orphaned_ready(&self.slot.refs.borrow(), ref_pin, &mut garbage);
-        cache::shrink_map(&mut self.slot.refs.borrow_mut(), 16);
-        drop_media_garbage(garbage);
-    }
 }
 
 thread_local! {
@@ -570,13 +428,6 @@ fn live_peers() -> Option<Vec<Rc<StoreSlot>>> {
         list.retain(|w| w.upgrade().is_some_and(|rc| { live.push(rc); true }));
         (live.len() > 1).then_some(live)
     })
-}
-
-#[derive(Clone, Copy)]
-enum MdTrim {
-    Active(usize, usize, usize),
-    Rest,
-    Pixels(usize, usize),
 }
 
 #[derive(Clone, Copy)]
@@ -612,7 +463,7 @@ fn metric_excess(metric: Metric, caller_id: u64, caller_used: usize, global_budg
 fn trim_metric_peers(metric: Metric, caller_id: u64, mut excess: usize, garbage: &mut MediaGarbage) -> usize {
     let Some(mut stores) = live_peers() else { return excess };
     stores.retain(|s| s.id != caller_id && metric.eligible(s));
-    stores.sort_by_key(|s| s.sort_key());
+    stores.sort_unstable_by_key(|s| (s.sort_key(), s.id));
     for peer in stores {
         if excess == 0 { break; }
         let cur = metric.measure(&peer);
@@ -646,7 +497,7 @@ pub(super) fn markdown_excess(
 pub(super) fn trim_peer_markdown(caller_md_id: u64, mut px_excess: usize, mut byte_excess: usize, pixel_scope: PeerScope) -> (usize, usize) {
     let Some(mut stores) = live_peers() else { return (px_excess, byte_excess) };
     stores.retain(|s| s.markdown.id() != caller_md_id && (s.is_parked() || (pixel_scope == PeerScope::ParkedThenActive && px_excess > 0)));
-    stores.sort_by_key(|s| s.sort_key());
+    stores.sort_unstable_by_key(|s| (s.sort_key(), s.id));
     for peer in stores {
         if px_excess == 0 && byte_excess == 0 { break; }
         let peer_px = if peer.is_parked() || pixel_scope == PeerScope::ParkedThenActive { px_excess } else { 0 };
@@ -666,6 +517,32 @@ pub struct MediaBytes {
     pub ref_bytes: usize,
     pub md_pixels: usize,
     pub md_bytes: usize,
+}
+
+/// Seed export-time pointer deduplication before walking transcripts: Rune's
+/// StreamMotion lease already covers the exact allocation backing each stream.
+/// Other allocations with identical content are still charged to their owners.
+pub fn stream_sources() -> HashSet<usize> {
+    let mut seen = HashSet::new();
+    REGISTRY.with(|reg| {
+        let Ok(list) = reg.try_borrow() else { return };
+        for slot in list.iter().filter_map(Weak::upgrade) {
+            if let Ok(images) = slot.images.try_borrow() {
+                for e in images.values() {
+                    let p = &e.prepared;
+                    if p.thumb.owns_stream(&p.image) { seen.insert(p.bytes.as_ptr().addr()); }
+                }
+            }
+            if let Ok(refs) = slot.refs.try_borrow() {
+                for r in refs.values() {
+                    if let RefSlot::Decoded { image, thumb, bytes, .. } = r && thumb.owns_stream(image) {
+                        seen.insert(bytes.as_ptr().addr());
+                    }
+                }
+            }
+        }
+    });
+    seen
 }
 
 /// Sums decoded pixel bytes and encoded ref/markdown bytes across all live [`MediaStore`](super::MediaStore)s
@@ -694,18 +571,19 @@ pub fn total_bytes(seen_bytes: &mut std::collections::HashSet<usize>) -> MediaBy
             }
             if let Ok(refs) = slot.refs.try_borrow() {
                 for r in refs.values() {
-                    if let RefSlot::Decoded { image, .. } = r
-                        && seen_images.insert(image.id())
-                    {
-                        out.pixels = out.pixels.saturating_add(r.pixel_weight());
+                    if let RefSlot::Decoded { image, thumb, .. } = r {
+                        if seen_images.insert(image.id()) {
+                            out.pixels = out.pixels.saturating_add(r.pixel_weight());
+                        }
+                        if thumb.owns_stream(image) { continue; }
                     }
                     let bytes = r.bytes();
-                    if !bytes.is_empty() && seen_bytes.insert(Arc::as_ptr(bytes).cast::<()>() as usize) {
+                    if !bytes.is_empty() && seen_bytes.insert(Arc::as_ptr(bytes).cast::<()>().addr()) {
                         out.ref_bytes = out.ref_bytes.saturating_add(bytes.len());
                     }
                 }
             }
-            let (md_px, md_b) = slot.markdown.measure_bytes();
+            let (md_px, md_b) = slot.markdown.export_bytes();
             out.md_pixels = out.md_pixels.saturating_add(md_px);
             out.md_bytes = out.md_bytes.saturating_add(md_b);
         }

@@ -15,8 +15,8 @@ use crate::turns;
 
 /// Approximate UI-thread owned heap bytes retained across timeline TLS caches
 /// (`projection::SESSIONS`, `turn_cache::TURNS`, `group_hash::CACHE`, `stamp_cache::CACHE`,
-/// `row_height::TEXT_SCANS` + `EST_CACHE`, `turn_of::TURN_OF`, `parts::ABS_CACHE`, and
-/// `table_fmt::STREAM_CACHE`).
+/// `row_height::TEXT_SCANS` + `EST_CACHE`, `turn_of::TURN_OF`, `pose::STICKY_CACHE`,
+/// `parts::ABS_CACHE`, and `table_fmt::STREAM_CACHE`).
 pub fn tls_cache_bytes() -> usize {
     let mut seen_rc = HashSet::new();
     super::projection::cache_bytes(&mut seen_rc)
@@ -25,6 +25,7 @@ pub fn tls_cache_bytes() -> usize {
         .saturating_add(super::stamp_cache::cache_bytes())
         .saturating_add(super::row_height::cache_bytes())
         .saturating_add(super::turn_of_cache_bytes())
+        .saturating_add(super::pose::cache_bytes())
         .saturating_add(super::parts::cache_bytes())
         .saturating_add(crate::table_fmt::cache_bytes())
 }
@@ -38,8 +39,33 @@ pub(crate) fn rest_trim(keep_sessions: Option<&[&str]>, full_rest: bool) {
     super::turn_cache::rest_trim(&kept, full_rest);
     super::row_height::rest_trim(!kept.is_empty(), full_rest);
     super::rest_turn_of(&kept);
+    super::pose::rest_trim(&kept);
     super::parts::rest_trim();
     crate::table_fmt::rest_trim();
+}
+
+/// Active 30-second retention: drops closed/stale sessions from per-session timeline TLS caches
+/// while preserving all `keep_sessions` (all open tabs + sibling windows) untouched for 0 ms switch.
+pub(crate) fn retain_sessions(keep_sessions: &[&str]) {
+    let Some(kept) = super::projection::rest_trim_for(Some(keep_sessions)) else { return };
+    super::group_hash::rest_trim(&kept, false);
+    super::stamp_cache::rest_trim(&kept, false);
+    super::turn_cache::retain_kept(&kept);
+    super::rest_turn_of(&kept);
+    super::pose::rest_trim(&kept);
+}
+
+/// Immediately evicts closed or hibernated `session_ids` from all per-session timeline TLS caches.
+pub(crate) fn forget_sessions(session_ids: &[String]) {
+    if session_ids.is_empty() {
+        return;
+    }
+    super::projection::forget_sessions(session_ids);
+    super::turn_cache::forget_sessions(session_ids);
+    super::group_hash::forget_sessions(session_ids);
+    super::stamp_cache::forget_sessions(session_ids);
+    super::forget_turn_of(session_ids);
+    super::pose::forget_sessions(session_ids);
 }
 
 pub(super) fn rc_rows_bytes(chunk: &Rc<[RowSpec]>, seen_rc: &mut HashSet<usize>) -> usize {
@@ -114,6 +140,7 @@ pub(super) fn group_hash_entry_bytes(sc: &SessionCache) -> usize {
         .saturating_add(sc.per_msg.capacity().saturating_mul(std::mem::size_of::<Option<u64>>()))
         .saturating_add(sc.per_msg_detail.capacity().saturating_mul(std::mem::size_of::<Option<u64>>()))
         .saturating_add(sc.part_detail.table_bytes())
+        .saturating_add(sc.plans.bytes())
         .saturating_add(sc.ranges.capacity().saturating_mul(std::mem::size_of::<(usize, usize, bool)>() + std::mem::size_of::<u64>() + 1))
         .saturating_add(sc.detail_ranges.capacity().saturating_mul(std::mem::size_of::<(usize, usize)>() + std::mem::size_of::<u64>() + 1))
 }
@@ -133,7 +160,10 @@ fn row_spec_heap_bytes(r: &RowSpec, seen_rc: &mut HashSet<usize>) -> usize {
         RowContent::Turn { detail, .. } => {
             let kind = match &detail.kind {
                 TurnRowKind::Group { group, fold, .. } => {
-                    rc_locs_bytes(group, seen_rc).saturating_add(fold.as_deref().map_or(0, str::len))
+                    let bytes = if seen_rc.insert(Rc::as_ptr(group) as usize) {
+                        std::mem::size_of::<super::GroupLocs>() + std::mem::size_of_val(&group[..])
+                    } else { 0 };
+                    bytes.saturating_add(fold.as_deref().map_or(0, str::len))
                 }
                 TurnRowKind::Events { group }
                 | TurnRowKind::Thought { group, .. }

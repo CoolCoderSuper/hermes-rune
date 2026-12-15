@@ -119,6 +119,13 @@ pub(crate) fn render_gallery<S: TimelineHost>(
     let mut visuals: Vec<VisualItem> = Vec::new();
     let mut audios: Vec<AudioItem> = Vec::new();
     let mut any_loading = false;
+    // One ask for the gallery's clips, so the host checks the ones it doesn't know yet together.
+    let clips: Vec<(&str, Option<&str>)> = paths
+        .iter()
+        .filter(|path| matches!(inline_media_tag(path), Some(MediaTag::Video | MediaTag::Audio)))
+        .map(|path| (path.as_str(), folders.get(path).map(String::as_str)))
+        .collect();
+    let mut clip_sources = s.reply_media_sources(session, &clips, cfg.lookup).into_iter();
 
     for path in paths {
         let folder_hint = folders.get(path).map(String::as_str);
@@ -140,7 +147,7 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                 MediaImageState::Missing => {}
             },
             Some(MediaTag::Video) => {
-                if let Some(display_path) = s.reply_media_source(session, path, folder_hint, cfg.lookup) {
+                if let Some(display_path) = clip_sources.next().flatten() {
                     let aspect = store
                         .videos
                         .natural_aspect(sid, gallery_key, visuals.len())
@@ -154,7 +161,7 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                 }
             }
             Some(MediaTag::Audio) => {
-                if let Some(display_path) = s.reply_media_source(session, path, folder_hint, cfg.lookup) {
+                if let Some(display_path) = clip_sources.next().flatten() {
                     audios.push(AudioItem {
                         path: path.clone(),
                         display_path,
@@ -223,7 +230,7 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                     store.videos.pause_prefix(active.as_deref(), &gk);
                     store.audio.pause_prefix(active.as_deref(), &gk);
                 }
-                tx.instant();
+                if s.smooth_timeline() && !s.reduced_motion() { tx.animated(); } else { tx.instant(); }
             });
         out = out.child(toggle_btn);
     }
@@ -280,12 +287,13 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                         directory: dir_owned.clone(),
                         src: resolved_src.clone(),
                     };
+                    // Leaf `radius(TILE_RADIUS)` rounds both the tile fill and `pixels_fit`
+                    // image quad directly in the shader without ancestor `clip_rounded`.
                     let tile = el()
                         .key(format!("img-{i}"))
                         .absolute(frame.x, frame.y)
                         .size(frame.width, frame.height)
                         .radius(TILE_RADIUS)
-                        .clip_rounded(TILE_RADIUS)
                         .fill(p.layer2)
                         .pixels_fit(image.pixels(), fit)
                         .role("button")
@@ -358,7 +366,7 @@ pub(crate) fn render_gallery<S: TimelineHost>(
                 )
                 .on_press(move |s: &mut S, tx: &mut Tx| {
                     s.media_store_mut().media_ui.expand(&fk);
-                    tx.instant();
+                    if s.smooth_timeline() && !s.reduced_motion() { tx.animated(); } else { tx.instant(); }
                 });
             block = block.child(badge);
         }
@@ -412,11 +420,11 @@ pub(crate) fn reply_markdown<S: TimelineHost>(
         render_gallery(s, p, session, gkey, row_key, paths, mentioned, &folders, cfg, width, true, message)
     };
     if cfg.placement == Placement::Reply {
-        let mut all_paths = Vec::new();
-        let mut all_mentioned = Vec::new();
+        let mut all_paths = Vec::with_capacity(groups.iter().map(|g| g.paths.len()).sum());
+        let mut all_mentioned = Vec::with_capacity(groups.iter().map(|g| g.mentioned.len()).sum());
         for g in &groups {
-            all_paths.extend(g.paths.iter().cloned());
-            all_mentioned.extend(g.mentioned.iter().cloned());
+            all_paths.extend_from_slice(&g.paths);
+            all_mentioned.extend_from_slice(&g.mentioned);
         }
         let gallery = render(&format!("{row_key}-media-end"), &all_paths, &all_mentioned)?;
         return Some(col().w_full().gap(GALLERY_GAP).child(render_slice(0..src.len(), "").key("md-0")).child(gallery.mb(8.0)));

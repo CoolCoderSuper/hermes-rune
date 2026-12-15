@@ -69,7 +69,7 @@ fn turn_preview(talk: &Transcript, index: usize) -> Option<(String, String)> {
     let Message::User { text, .. } = talk.messages.get(index)? else {
         return None;
     };
-    let prompt = excerpt(text);
+    let prompt = text.with_str(excerpt);
     let mut reply = String::new();
     for message in &talk.messages[index + 1..] {
         if matches!(message, Message::User { .. }) {
@@ -83,7 +83,7 @@ fn turn_preview(talk: &Transcript, index: usize) -> Option<(String, String)> {
                 if !reply.is_empty() {
                     reply.push(' ');
                 }
-                reply.push_str(&excerpt(text));
+                reply.push_str(&text.with_str(excerpt));
                 if reply.len() >= 512 {
                     break;
                 }
@@ -158,7 +158,8 @@ pub fn rail(s: &Desktop, talk: &Transcript) -> Option<El> {
                 .into_iter()
                 .enumerate()
                 .map(|(n, (index, id, body))| {
-                    let preview = body.trim_start().chars().take(100).collect::<String>();
+                    let preview =
+                        body.with_str(|v| v.trim_start().chars().take(100).collect::<String>());
                     let preview = preview.split_whitespace().collect::<Vec<_>>().join(" ");
                     let name = format!(
                         "{}  {}",

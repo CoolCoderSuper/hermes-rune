@@ -30,6 +30,24 @@ enum FoldEdge {
 }
 
 impl RowSpec {
+    /// Whether this row is still live inside `proj` and must bypass the settled stamp cache.
+    #[inline]
+    pub(super) fn is_live_turn_row(&self, proj: &super::Projection) -> bool {
+        match &self.content {
+            RowContent::Turn { start, end, detail, .. } => {
+                let turn_live = proj.turn_bounds(*start, *end, detail.live).1;
+                turn_live && (detail.live || detail.shimmers)
+            }
+            RowContent::TurnText { live, .. } => *live,
+            RowContent::TurnTail { .. }
+            | RowContent::Pending { .. }
+            | RowContent::PendingFooter
+            | RowContent::PendingNotice(..)
+            | RowContent::CompactionQueued(_) => true,
+            _ => false,
+        }
+    }
+
     /// A row that folds open and shut under its header, held in `expanded` by its row key or
     /// the key its body toggles ([Self::disclosure]): a tool group, a row of thoughts, a call on
     /// its own row, a question, a notice, or the quiet Compacted divider's summary.
@@ -141,11 +159,19 @@ impl RowSpec {
     }
 
     pub(super) fn wrap<S: TimelineHost>(&self, s: &S, el: El) -> El {
-        self.wrap_row(s, None, el, None, None, crate::style::content_w(), 0.0)
+        self.wrap_row(s, None, el, None, None, crate::style::content_w(), 0.0, self.streaming, None)
     }
 
-    pub(super) fn wrap_at<S: TimelineHost>(&self, s: &S, max_w: f32, pl: f32, el: El) -> El {
-        self.wrap_row(s, None, el, None, None, max_w, pl)
+    pub(super) fn wrap_text<S: TimelineHost>(
+        &self,
+        s: &S,
+        max_w: f32,
+        pl: f32,
+        streaming: bool,
+        landing: Option<crate::working::LandingOwner>,
+        el: El,
+    ) -> El {
+        self.wrap_row(s, None, el, None, None, max_w, pl, streaming, landing)
     }
 
     pub(super) fn wrap_question<S: TimelineHost>(
@@ -157,7 +183,7 @@ impl RowSpec {
         el: El,
     ) -> El {
         let open = crate::question_row::is_open(s, id, status, payload);
-        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0)
+        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0, self.streaming, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -182,7 +208,7 @@ impl RowSpec {
                 }
             }),
         };
-        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0)
+        self.wrap_row(s, None, el, None, Some(open), crate::style::content_w(), 0.0, self.streaming, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -213,7 +239,7 @@ impl RowSpec {
     }
 
     pub(super) fn wrap_tail<S: TimelineHost>(&self, s: &S, el: El, fold: super::tail::TailFold) -> El {
-        self.wrap_row(s, None, el, Some(fold), None, crate::style::content_w(), 0.0)
+        self.wrap_row(s, None, el, Some(fold), None, crate::style::content_w(), 0.0, self.streaming, None)
     }
 
     /// A prompt's row: [`Self::wrap`] with its turn heading first, so a reader reaches the
@@ -232,7 +258,7 @@ impl RowSpec {
             .role("heading")
             .level(2)
             .label(turn_words(turn, more, text));
-        self.wrap_row(s, Some(heading), bubble, None, None, crate::style::content_w(), 0.0)
+        self.wrap_row(s, Some(heading), bubble, None, None, crate::style::content_w(), 0.0, self.streaming, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -245,38 +271,100 @@ impl RowSpec {
         body_open: Option<bool>,
         max_w: f32,
         pl: f32,
+        streaming: bool,
+        landing: Option<crate::working::LandingOwner>,
     ) -> El {
         // Inter-turn and pre-divider spacing lives in standalone `RowContent::Gap` rows so
         // collapsible rows clip cleanly at their own bottom edge without overhanging padding.
         let row = col().w_full().max_w(max_w);
         let row = if pl > 0.0 { row.pl(pl) } else { row };
         let row = row.children(heading).child(el);
-        let row = if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) && s.smooth_timeline() {
+        if s.software_decorative_reduced() {
+            return if streaming {
+                row
+            } else if matches!(self.content, RowContent::PendingFooter) {
+                row.fold_glide(rune::Spring::NONE).fold_feather(0.0).transition(rune::Transition::none())
+            } else if matches!(
+                self.content,
+                RowContent::TurnTail { .. }
+                    | RowContent::User { .. }
+                    | RowContent::Pending { .. }
+                    | RowContent::TurnFooter { .. }
+                    | RowContent::TurnDiff { .. }
+                    | RowContent::CompactionQueued(_)
+                    | RowContent::TurnDivider(_)
+            ) || self.folds()
+                || self.key.starts_with("a-")
+                || self.prompt_fold(s).is_some()
+            {
+                row.fold_glide(rune::Spring::NONE).fold_feather(0.0)
+            } else {
+                row
+            };
+        }
+        let smooth = s.smooth_timeline();
+        let mut row = if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) && smooth {
             row.joined_row_face("bubble")
         } else { row };
         let k = s.knobs();
-        if self.streaming {
-            row.streaming(true).on_growth_settled_tx(crate::working::on_growth_settled::<S>)
-        } else if matches!(self.content, RowContent::TurnTail { .. }) {
-            // The running turn's tail glides on the actions spring for normal status/footer
-            // transitions, and on the disclosure fold spring (matching standalone `th-` thoughts)
-            // for as long as its live thinking body is open or shutting.
-            match tail_fold.unwrap_or(super::tail::TailFold::Actions) {
-                super::tail::TailFold::Closing => {
-                    row.clip_soft(0.0).fold_glide(crate::disclosure::fold(k)).fold_feather(k.get(&crate::disclosure::FOLD_FEATHER))
+        let claiming = landing.as_ref().is_some_and(|owner| s.working_state().settling_owner(owner));
+        // While settling the row is unshaped: write its laid-out target and release Copy immediately
+        // when drawn already rests at target, or wake once on first paint if never drawn yet.
+        if claiming
+            && let Some(owner) = &landing
+            && let Some([drawn, target]) = s.ends().recall.marks(&owner.session).drawn_and_target(&owner.row_key)
+        {
+            let owner = owner.clone();
+            row = row.on_layout_tx(move |s: &mut S, rect, tx| {
+                target.set(rect);
+                let [_, _, dw, dh] = drawn.get();
+                if dh > 0.0 && dw > 0.0 && (dh - rect[3]).abs() < 0.001 && (dw - rect[2]).abs() < 0.001 {
+                    crate::working::on_growth_settled_row::<S>(s, tx, owner.clone());
+                } else {
+                    tx.live_only();
+                    if dh <= 0.0 || dw <= 0.0 {
+                        tx.wake_after(std::time::Duration::ZERO);
+                    }
                 }
-                super::tail::TailFold::Open => {
-                    row.fold_glide(crate::disclosure::fold(k)).fold_feather(0.0)
+            });
+        }
+        // Register the owning row's handler while settling, even after it stops streaming: the
+        // ordinary text row would otherwise drop the callback before its final growth lands.
+        if streaming || claiming {
+            let owner = landing.clone();
+            let row = if streaming { row.streaming(true) } else { row };
+            row.on_growth_settled_tx(move |s: &mut S, tx: &mut rune::Tx| {
+                if let Some(owner) = &owner {
+                    crate::working::on_growth_settled_row::<S>(s, tx, owner.clone());
+                }
+            })
+        } else if matches!(self.content, RowContent::TurnTail { .. }) {
+            // The running turn's tail glides on `growth(k)` (`0.32 s`) in smooth mode (matching
+            // arriving closed/compact rows) or `actions_tail(k)` (`0.34 s`) in plain mode for
+            // normal status/footer transitions, on `SLIDE` with zero feather while landing under a
+            // newly submitted prompt (matching `Gap` and `User` so `[gap, u-msg, tail]` link into
+            // one sequential growth run), and on the disclosure fold spring (matching standalone
+            // `th-` thoughts) for as long as its live thinking body is open or shutting.
+            match tail_fold.unwrap_or(super::tail::TailFold::Actions) {
+                super::tail::TailFold::Landing => {
+                    row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
                 }
                 super::tail::TailFold::Actions => {
-                    row.fold_glide(crate::knobs::actions_tail(k))
+                    let spring = if smooth { crate::knobs::growth(k) } else { crate::knobs::actions_tail(k) };
+                    row.fold_glide(spring)
                 }
             }
+        } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. })
+            && (!smooth || s.reduced_motion())
+        {
+            // An instant close forgets the disclosure, so prompt_fold can already be None.
+            row.fold_glide(rune::Spring::NONE).fold_feather(0.0)
         } else if let Some(closing) = self.prompt_fold(s) {
             // A long prompt or a clamped quote folding glides on the fold's own spring, so it
             // matches the disclosures beside it instead of the stack's slower arrival.
             let row = if closing { row.clip_soft(0.0) } else { row };
-            row.fold_glide(crate::disclosure::fold(k)).fold_feather(0.0)
+            let spring = if crate::disclosure::springing(s) { crate::disclosure::fold(k) } else { rune::Spring::NONE };
+            row.fold_glide(spring).fold_feather(0.0)
         } else if matches!(self.content, RowContent::PendingFooter) {
             // Moves on the exact same SLIDE spring as the steer bubbles above it; soft 12 pt
             // feather ensures delivery unmount never hard-slices the label while collapsing.
@@ -284,7 +372,7 @@ impl RowSpec {
             // clears the footer band before "Pending" eases in, keeps opacity at 1.0 while mounted
             // across subsequent steers, and fades smoothly out on delivery unmount.
             let row = row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0);
-            if s.smooth_timeline() && !s.reduced_motion() {
+            if smooth && !s.reduced_motion() {
                 let mut tr = rune::Transition::opacity()
                     .springs(rune::SpringPair::new(opencode_ui::roll::SLIDE, rune::Spring::new(0.16, 0.0)));
                 tr.insertion.opacity_window = (0.45, 1.0);
@@ -292,28 +380,43 @@ impl RowSpec {
             } else {
                 row.transition(rune::Transition::none())
             }
-        } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. } | RowContent::TurnFooter { .. }) {
-            // User/Pending prompts and sealed TurnFooters (growing their bottom `under` room when
-            // a new prompt lands below) glide on SLIDE with zero feather mask over Copy/meta.
+        } else if matches!(self.content, RowContent::User { .. } | RowContent::Pending { .. }) {
+            // A prompt rising in the timeline instead of above it needs a soft
+            // reveal at the growth edge. The feather disappears at rest.
+            row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(12.0)
+        } else if matches!(self.content, RowContent::TurnFooter { .. }) {
+            // Sealed footers grow their bottom room without feathering Copy/meta.
             row.fold_glide(opencode_ui::roll::SLIDE).fold_feather(0.0)
         } else if self.folds() {
-            // A fold glides on its own quick spring, however long it is. Shutting, what it showed
-            // hangs below the header until it unmounts, and Rune clips a row only while its height
-            // moves: a short group lands first, and its steps flashed over the rows below (t1107).
-            // An open group is a container: a tool or file toggling inside it moves its height, so
-            // it feathers nothing and its cards and trailing Output rows are never faded or
-            // clipped by a child's fold (#1362). While closed (such as when mounting at the live
-            // tail), it keeps a proportional 10 pt feather instead of a 0 pt razor cut.
+            // Interactive open/close glides on the quick disclosure fold spring (`0.20 s`).
+            // Shutting, what it showed hangs below the header until it unmounts, and Rune clips a
+            // row only while its height moves: a short group lands first, and its steps flashed
+            // over the rows below (t1107). An open group is a container: a tool or file toggling
+            // inside it moves its height, so it feathers nothing and its cards and trailing Output
+            // rows are never faded or clipped by a child's fold (#1362). While closed (such as
+            // when mounting at the live tail), it keeps a proportional 10 pt feather; in smooth
+            // mode it glides on `growth(k)` (`0.32 s`, matching `TurnTail`) so newly arriving
+            // closed tool rows never outrun a shrinking `TurnTail` or reverse rows downward.
             let disc_state = s.expanded().get(&self.disclosure());
             let rising_tall = matches!(disc_state, Some(crate::disclosure::Disclosure::OpeningTail { skip, .. }) if skip > 0);
             let shutting_tail = matches!(disc_state, Some(crate::disclosure::Disclosure::Shutting { skip, .. }) if skip > 0);
             let fold_edge = k.get(&crate::disclosure::FOLD_FEATHER);
-            let (row, feather) = match self.fold_edge_state(s, body_open) {
+            let edge = self.fold_edge_state(s, body_open);
+            let (row, feather) = match edge {
                 FoldEdge::Closing => (row.clip_soft(0.0), if shutting_tail { 0.0 } else { fold_edge }),
                 FoldEdge::Open => (row, 0.0),
                 FoldEdge::Closed => (row, COMPACT_FEATHER.min(fold_edge)),
             };
-            let spring = if rising_tall { crate::knobs::growth(k) } else { crate::disclosure::fold(k) };
+            // Prepending a measured prefix isn't a second open. Land the outer
+            // extent with the inner rows; stick_bottom or the detached keep
+            // then consumes exactly this delta without cutting a live sibling.
+            let spring = if matches!(disc_state, Some(crate::disclosure::Disclosure::SettlingTail { .. })) {
+                rune::Spring::NONE
+            } else if rising_tall || (smooth && edge == FoldEdge::Closed) {
+                crate::knobs::growth(k)
+            } else {
+                crate::disclosure::fold(k)
+            };
             row.fold_glide(spring).fold_feather(feather)
         } else if matches!(self.content, RowContent::TurnDiff { .. }) {
             // Changed files open and shut their own height (`turn_diff`), so the row is their
@@ -324,12 +427,15 @@ impl RowSpec {
             row.fold_glide(crate::disclosure::fold(k)).fold_feather(k.get(&crate::disclosure::FOLD_FEATHER))
         } else if self.key.starts_with("a-") || matches!(self.content, RowContent::CompactionQueued(_)) {
             // Compact single-line subagent events and queued-compaction dividers use a proportional
-            // 10 pt bottom feather so a 24 pt stack mask never buries a 28 pt row on arrival.
+            // 10 pt bottom feather (on `growth(k)` in smooth mode so arrivals match `TurnTail`
+            // without overshoot, or `disclosure::fold(k)` in plain mode).
             let feather = COMPACT_FEATHER.min(k.get(&crate::disclosure::FOLD_FEATHER));
-            row.fold_glide(crate::disclosure::fold(k)).fold_feather(feather)
+            let spring = if smooth { crate::knobs::growth(k) } else { crate::disclosure::fold(k) };
+            row.fold_glide(spring).fold_feather(feather)
         } else if matches!(self.content, RowContent::TurnDivider(_)) {
             let feather = DIVIDER_FEATHER.min(k.get(&crate::disclosure::FOLD_FEATHER));
-            row.fold_glide(crate::disclosure::fold(k)).fold_feather(feather)
+            let spring = if smooth { crate::knobs::growth(k) } else { crate::disclosure::fold(k) };
+            row.fold_glide(spring).fold_feather(feather)
         } else {
             // Finished content opens in one quick glide, which a pinned timeline follows.
             row.arrives_whole()

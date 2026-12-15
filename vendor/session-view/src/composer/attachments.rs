@@ -1,4 +1,6 @@
-//! Composer attachment encoding, image paste, file helpers, and thumbnail/file chip row (`p254`).
+//! Composer attachment encoding, clipboard media, file helpers, and thumbnail/file chip row (`p254`).
+
+pub mod audio;
 
 use std::path::Path;
 
@@ -23,16 +25,19 @@ pub fn native_mime(path: &Path) -> Option<&'static str> {
         Some("gif") => Some("image/gif"),
         Some("webp") => Some("image/webp"),
         Some("pdf") => Some("application/pdf"),
-        _ => None,
+        Some(ext) => audio::mime_for_extension(ext),
+        None => None,
     }
 }
 
 /// Like [`native_mime`], filtered to modalities the selected model reads natively
-/// (`attachments.ts:224-231`).
+/// (`packages/app/src/composer/attachments/attachments.ts` `native`), extended to audio that
+/// the server can forward (`packages/core/src/session/model-request.ts` `unsupportedMedia`).
 pub fn native_mime_for(path: &Path, input: crate::pickers::AttachmentInput) -> Option<&'static str> {
     match native_mime(path)? {
         "application/pdf" if input.pdf => Some("application/pdf"),
         m if m.starts_with("image/") && input.image => Some(m),
+        m if m.starts_with("audio/") && input.audio => Some(m),
         _ => None,
     }
 }
@@ -64,7 +69,7 @@ pub fn head(path: &Path) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Loads a native image/PDF file small enough to travel inline.
+/// Loads a native media file small enough to travel inline.
 pub fn from_path(path: &Path) -> Result<Attachment, String> {
     let name = name_of(path);
     let mime = native_mime(path).ok_or_else(|| format!("{name} doesn't go inline"))?;
@@ -89,7 +94,7 @@ pub fn is_rich_text_paste(content: &ClipboardContent) -> bool {
                 .any(|t| t.eq_ignore_ascii_case("text/rtf") || t.eq_ignore_ascii_case("application/rtf")))
 }
 
-/// Plain/HTML clipboard text kept as a fallback while an async image format read runs.
+/// Plain/HTML clipboard text kept as a fallback while an async media format read runs.
 pub struct FallbackText {
     pub text: String,
     pub html: Option<String>,
@@ -149,9 +154,9 @@ pub fn clipboard_image_format(offered: &[String]) -> Option<(String, &'static st
     None
 }
 
-/// Validates size (`1..=MAX_BYTES`) and magic header bytes for raw clipboard image payloads.
-pub fn valid_image_bytes(mime: &str, bytes: &[u8]) -> bool {
-    if bytes.is_empty() || bytes.len() > MAX_BYTES {
+/// Validates magic header bytes for raw clipboard image payloads (non-empty).
+pub fn has_image_magic(mime: &str, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
         return false;
     }
     match mime {
@@ -163,50 +168,142 @@ pub fn valid_image_bytes(mime: &str, bytes: &[u8]) -> bool {
     }
 }
 
-/// Attaches decoded or raw clipboard image bytes as `pasted-image-N.<ext>`.
+/// Validates size (`1..=MAX_BYTES`) and magic header bytes for raw clipboard image payloads.
+pub fn valid_image_bytes(mime: &str, bytes: &[u8]) -> bool {
+    bytes.len() <= MAX_BYTES && has_image_magic(mime, bytes)
+}
+
+/// Result of attempting to attach clipboard files or pasted media.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PasteOutcome {
+    Attached,
+    /// Rejected with a user-visible toast (e.g. >20 MiB or non-vision model); do not fall through
+    /// to another image decoder or double-toast.
+    Rejected,
+    Unhandled,
+}
+
+/// Picks the lowest unused `pasted-image-N.<ext>` name across `existing`.
+pub fn next_pasted_image_name(existing: &[Attachment], ext: &str) -> String {
+    next_pasted_name("image", ext, |name| existing.iter().any(|a| a.name == name))
+}
+
+/// Clipboard bytes have no filename; reuse an available number when a chip is removed.
+pub fn next_pasted_name(kind: &str, ext: &str, taken: impl Fn(&str) -> bool) -> String {
+    let mut n = 1usize;
+    loop {
+        let candidate = format!("pasted-{kind}-{n}.{ext}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+/// Attaches decoded or raw clipboard image bytes as the lowest unused `pasted-image-N.<ext>`,
+/// enforcing the 20 MiB inline limit and the selected model's vision support with a clear toast.
+pub fn try_attach_pasted_image<S: ComposerHost>(
+    s: &mut S,
+    mime: &str,
+    ext: &str,
+    bytes: impl Into<std::sync::Arc<[u8]>>,
+) -> PasteOutcome {
+    if s.composer_shell_mode() {
+        return PasteOutcome::Unhandled;
+    }
+    let bytes: std::sync::Arc<[u8]> = bytes.into();
+    if bytes.is_empty() {
+        return PasteOutcome::Unhandled;
+    }
+    if bytes.len() > MAX_BYTES {
+        let title = opencode_i18n::t!("rune.attach.failed");
+        let desc = opencode_i18n::t!("desktop.picker.error.sizeLimit", limit = MAX_BYTES >> 20);
+        s.composer_paste_rejected(title, &desc);
+        return PasteOutcome::Rejected;
+    }
+    if !s.composer_accepts_images() {
+        let title = opencode_i18n::t!("rune.attach.failed");
+        s.composer_paste_rejected(title, "The selected model does not support image attachments.");
+        return PasteOutcome::Rejected;
+    }
+    let name = next_pasted_image_name(s.composer_attachments(), ext);
+    if s.composer_paste_attachment(Attachment {
+        mime: mime.into(),
+        name,
+        bytes,
+        media: None,
+    }) {
+        PasteOutcome::Attached
+    } else {
+        PasteOutcome::Unhandled
+    }
+}
+
+/// Attaches decoded or raw clipboard image bytes as the lowest unused `pasted-image-N.<ext>`.
 pub fn attach_pasted_image<S: ComposerHost>(
     s: &mut S,
     mime: &str,
     ext: &str,
     bytes: impl Into<std::sync::Arc<[u8]>>,
 ) -> bool {
-    let n = s.composer_attachments().len() + 1;
-    s.composer_paste_attachment(Attachment {
-        mime: mime.into(),
-        name: format!("pasted-image-{n}.{ext}"),
-        bytes: bytes.into(),
-        media: None,
-    })
+    try_attach_pasted_image(s, mime, ext, bytes) == PasteOutcome::Attached
+}
+
+/// Synchronously attaches files or a pre-decoded PNG image from `content`, reporting whether an
+/// attachment landed or was explicitly rejected.
+pub fn paste_immediate_outcome<S: ComposerHost>(s: &mut S, content: &ClipboardContent) -> PasteOutcome {
+    if s.composer_shell_mode() {
+        return PasteOutcome::Unhandled;
+    }
+    if !content.files().is_empty() && s.composer_paste_files(content.files()) {
+        return PasteOutcome::Attached;
+    }
+    let Some(img) = content.image() else { return PasteOutcome::Unhandled };
+    try_attach_pasted_image(s, "image/png", "png", img.png())
 }
 
 /// Synchronously attaches files or a pre-decoded PNG image from `content`.
 pub fn paste_immediate<S: ComposerHost>(s: &mut S, content: &ClipboardContent) -> bool {
-    if !content.files().is_empty() && s.composer_paste_files(content.files()) {
-        return true;
-    }
-    let Some(img) = content.image() else { return false };
-    attach_pasted_image(s, "image/png", "png", img.png())
+    paste_immediate_outcome(s, content) == PasteOutcome::Attached
 }
 
 /// Pastes files or an image from the clipboard into the host's composer attachments.
 pub fn paste<S: ComposerHost>(s: &mut S, content: &ClipboardContent, tx: &mut Tx) -> bool {
     // Word, Excel and other Office apps add RTF and a rendered image beside the text; let the
     // text field paste the text instead of attaching the rendered image (`opencode#68197`).
-    if is_rich_text_paste(content) {
+    // Shell mode (`!`) accepts only text, never binary or file attachments.
+    if s.composer_shell_mode() || is_rich_text_paste(content) {
         return false;
     }
-    if paste_immediate(s, content) {
-        tx.follow_edge();
-        return true;
+    match paste_immediate_outcome(s, content) {
+        PasteOutcome::Attached => {
+            tx.follow_edge();
+            return true;
+        }
+        PasteOutcome::Rejected => {
+            tx.instant();
+            return true;
+        }
+        PasteOutcome::Unhandled => {}
     }
     #[cfg(not(target_arch = "wasm32"))]
     if let Some((raw_fmt, mime, ext)) = clipboard_image_format(content.offered_types()) {
         let fallback = FallbackText::from_content(content);
         tx.read_clipboard_format(raw_fmt, move |s: &mut S, data, tx| {
-            if let Some(bytes) = data.filter(|b| valid_image_bytes(mime, b)) {
-                if attach_pasted_image(s, mime, ext, bytes) {
-                    tx.animated();
-                    tx.follow_edge();
+            if !s.composer_shell_mode()
+                && let Some(bytes) = data.filter(|b| has_image_magic(mime, b))
+            {
+                match try_attach_pasted_image(s, mime, ext, bytes) {
+                    PasteOutcome::Attached => {
+                        tx.animated();
+                        tx.follow_edge();
+                    }
+                    PasteOutcome::Rejected => tx.instant(),
+                    PasteOutcome::Unhandled => {
+                        if let Some(fb) = fallback {
+                            fb.apply(s, tx);
+                        }
+                    }
                 }
             } else if let Some(fb) = fallback {
                 fb.apply(s, tx);
@@ -228,9 +325,15 @@ pub fn push_unique(list: &mut Vec<Attachment>, a: Attachment) -> bool {
     true
 }
 
-/// Launches prompt `local`'s text bubble (when present) and text-bearing attachment cards from the
-/// composer into the timeline, while pairing image thumbnails across the bumped `Fades::launch`
-/// epoch for `El::matched` morphing.
+/// A direct send has already appended its user message. A busy send or edited
+/// steer only exists in the inbox, even though it flies to the same bubble key.
+fn transcript_prompt<S: crate::TimelineHost>(s: &S, session: &str, local: &str) -> Option<bool> {
+    s.with_transcript(session, |t| match t.messages.iter().rev().find(|m| matches!(m, Message::User { .. } | Message::Note { .. })) {
+        Some(Message::User { id, text }) if id == local => Some(!text.is_blank()),
+        _ => None,
+    }).flatten()
+}
+
 pub(super) fn launch_prompt<S: crate::TimelineHost>(
     s: &mut S,
     session: &str,
@@ -238,39 +341,35 @@ pub(super) fn launch_prompt<S: crate::TimelineHost>(
     from: &str,
     tx: &mut Tx,
 ) {
-    let gate = s.working_state().fades.launch(local);
+    let prompt = transcript_prompt(s, session, local);
+    let has_text = prompt.unwrap_or_else(|| s.inbox_for(session)
+        .and_then(|i| i.items.iter().find(|i| i.id == local))
+        .is_some_and(|i| !i.text.trim().is_empty()));
     let refs = opencode_kit::mention::user_path_attachments(local);
-    for (i, r) in refs.iter().enumerate() {
-        tx.launch_gated(
-            format!("attachments-strip/path-{}", r.path),
-            format!("ui-{local}/attachments/ref-{i}"),
-            gate.clone(),
-        );
-    }
     let files = opencode_kit::model::user_files(local);
-    for (i, f) in files.iter().enumerate().filter(|(_, f)| !f.is_image()) {
-        tx.launch_gated(
-            format!("attachments-strip/chip-{}", identity(f)),
-            format!("ui-{local}/attachments/file-{i}"),
-            gate.clone(),
-        );
-    }
-    let has_text = s
-        .with_transcript(session, |t| {
-            t.messages.iter().rev().find(|m| m.id() == local).is_some_and(|m| match m {
-                Message::User { text, .. } => !text.trim().is_empty(),
-                _ => false,
-            })
-        })
-        .unwrap_or(false)
-        || s.inbox_for(session)
-            .and_then(|i| i.items.iter().find(|i| i.id == local))
-            .is_some_and(|i| !i.text.trim().is_empty());
     let has_bubble = has_text
         || !opencode_kit::model::user_comments(local).is_empty()
         || (refs.is_empty() && files.is_empty() && opencode_kit::model::user_secrets(local).is_empty());
+    let fades = &s.working_state().fades;
+    if files.iter().any(|f| f.is_image()) { fades.launch_attachments(local); }
+    // Pending owns its own presence fade. Only a real opening flight can hold Working.
+    let gate = (prompt.is_some() && (has_bubble || !refs.is_empty() || files.iter().any(|f| !f.is_image())))
+        .then(|| fades.launch(local));
+    let mut launch = |source: String, target: String| {
+        if let Some(gate) = &gate {
+            tx.launch_gated(source, target, gate.clone());
+        } else {
+            tx.launch(source, target);
+        }
+    };
+    for (i, r) in refs.iter().enumerate() {
+        launch(format!("attachments-strip/path-{}", r.path), format!("ui-{local}/attachments/ref-{i}"));
+    }
+    for (i, f) in files.iter().enumerate().filter(|(_, f)| !f.is_image()) {
+        launch(format!("attachments-strip/chip-{}", identity(f)), format!("ui-{local}/attachments/file-{i}"));
+    }
     if has_bubble {
-        tx.launch_gated(from, format!("u-{local}/bubble"), gate);
+        launch(from.to_owned(), format!("u-{local}/bubble"));
     }
 }
 
@@ -285,7 +384,7 @@ pub fn reconcile(echoes: &mut Vec<(String, String, String)>, t: &mut Transcript,
         }
         let known = |mid: &str| t.messages.iter().any(|m| m.id() == mid);
         let twin = fresh.iter().any(|m| {
-            matches!(m, Message::User { id: mid, text } if mid != id && text.trim() == body && !known(mid))
+            matches!(m, Message::User { id: mid, text } if mid != id && text.with_str(|s| s.trim() == body) && !known(mid))
         });
         if twin {
             t.messages.retain(|m| m.id() != id);
@@ -312,7 +411,11 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
     }
     let active_att = s.composer_active_attachment();
     let alt_held = s.composer_alt_held();
-    let att_epoch = s.working_state().fades.launches();
+    let att_epoch = s.working_state().fades.attachment_epoch();
+    let queue_card = |card: El, file: &str| match s.composer_queue_card_key(file) {
+        Some(key) => card.matched(key),
+        None => card,
+    };
     let chip_fade = opencode_ui::popover::motion::slide(s.knobs());
     let focus_ring = rune::Shadow { spread: 2.0, color: p.v2.border_focus, ..rune::Shadow::default() };
     // Chips come and go as the composer's height is already animating; their own exit must not
@@ -345,7 +448,11 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
                 (THUMB.0, thumb_flight(att_epoch, &id).child(inner))
             }
             None if f.is_image() && store.fetched(f) == Some(Fetched::Loading) => (THUMB.0, thumb_flight(att_epoch, &id)),
-            None => (160.0, with_alt_mention::<S>(card(p, &f.name, type_label(&f.name)).help(f.name.clone()).help_above(), alt_held, &att_key)),
+            None => {
+                let face = card(p, &f.name, type_label(&f.name)).help(f.name.clone()).help_above();
+                let face = if f.is_image() { face } else { queue_card(face, &att_key) };
+                (160.0, with_alt_mention::<S>(face, alt_held, &att_key))
+            }
         };
         let gone = id.clone();
         let remove = remove_button(p, &f.name, w, move |s: &mut S| s.composer_remove_attachment(&gone));
@@ -357,7 +464,7 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
         let active = active_att.as_deref() == Some(att_key.as_str());
         let remove = remove_button(p, &f.name, 160.0, move |s: &mut S| s.composer_remove_path_attachment(&gone));
         // Official wraps composer file cards in `<Tooltip value={file.path} placement="top">` (`editor.tsx:848`).
-        let body = with_alt_mention::<S>(path_card(p, f).help(f.path.clone()).help_above(), alt_held, &att_key);
+        let body = with_alt_mention::<S>(queue_card(path_card(p, f), &att_key).help(f.path.clone()).help_above(), alt_held, &att_key);
         r = r.child(attachment_chip(format!("path-{}", f.path), active, active_att.is_some() && !active, chip_fade, focus_ring, body, remove));
     }
     // An upload's card and its cancel (`editor.tsx:880-899`).
@@ -389,17 +496,25 @@ pub fn chips<S: ComposerHost>(s: &S, p: &Pal) -> Option<El> {
             FADE_RIGHT.with(|o| o.set(if at.max[0] > 0.0 && at.offset[0] < at.max[0] - 1.0 { 1.0 } else { 0.0 }));
         })
         .child(r);
+    // Let the slot open before the first card becomes legible. The slot's
+    // feather ends in the strip's 4 pt bottom padding, clear of the resting card.
+    let arrival = if s.smooth_timeline() && !s.reduced_motion() {
+        let mut tr = Transition::opacity().springs(rune::SpringPair::new(opencode_ui::roll::SLIDE, rune::Spring::NONE));
+        tr.insertion.opacity_window = (0.35, 1.0);
+        tr
+    } else {
+        Transition::none()
+    };
     Some(
         el().key("attachments")
-            .transition(Transition::none())
-            // The first chip mounts whole on frame 0, with no 180 ms fade under Reduce Motion.
-            .instant_entrances()
+            .transition(arrival)
             .w_full()
             // The fades keep to the composer's rounded top corners.
             .clip_corners([10.0, 10.0, 0.0, 0.0])
-            .child(strip)
-            .child(fade("attachments-fade-left", &FADE_LEFT, std::f32::consts::FRAC_PI_2))
-            .child(fade("attachments-fade-right", &FADE_RIGHT, -std::f32::consts::FRAC_PI_2)),
+            // Only the outer strip fades in. The individual chips mount whole.
+            .child(strip.instant_entrances())
+            .child(fade("attachments-fade-left", &FADE_LEFT, std::f32::consts::FRAC_PI_2).instant_entrances())
+            .child(fade("attachments-fade-right", &FADE_RIGHT, -std::f32::consts::FRAC_PI_2).instant_entrances()),
     )
 }
 
@@ -477,14 +592,17 @@ fn attachment_chip(
 }
 
 fn card_frame(p: &Pal, fill: rune::Color, title: &str, subtitle: El) -> El {
-    col()
+    card_ink(p, title, subtitle).fill(fill).box_shadow(Pal::ring_in(p.border))
+}
+
+/// Also positions the queue label over a single arriving card, even in a narrow row.
+pub(crate) fn card_slot() -> El {
+    col().w(160.0).padding(8.0).gap(6.0).radius(6.0)
+}
+
+fn card_ink(p: &Pal, title: &str, subtitle: El) -> El {
+    card_slot()
         .key("card")
-        .w(160.0)
-        .padding(8.0)
-        .gap(6.0)
-        .radius(6.0)
-        .fill(fill)
-        .box_shadow(Pal::ring_in(p.border))
         .child(text(title.to_owned()).font(CARD_TITLE).color(p.text).truncate_fade().w_full())
         .child(subtitle)
 }
@@ -498,10 +616,8 @@ fn card_icon_subtitle(p: &Pal, glyph: &'static rune::Icon, label: String) -> El 
 /// Card for a path-referenced attachment: directories (`application/x-directory`) render a
 /// folder glyph beside the localized `Folder` subtitle; files use [`card`] with [`type_label`].
 pub fn path_card(p: &Pal, r: &opencode_kit::prompt::PathAttachment) -> El {
-    if r.mime != opencode_kit::prompt::DIRECTORY_MIME {
-        return card(p, &r.name, type_label(&r.name));
-    }
-    card_frame(p, p.hover, &r.name, card_icon_subtitle(p, &ic::FOLDER, opencode_i18n::t!("deepLink.open.folder").to_owned()))
+    file_caption(p, &r.name, r.mime == opencode_kit::prompt::DIRECTORY_MIME)
+        .fill(p.hover).box_shadow(Pal::ring_in(p.border))
 }
 
 /// Card for an attached write-only environment secret (`editor.tsx:957-983`, `message-content.tsx:539-548`).
@@ -519,8 +635,19 @@ pub fn secret_card(p: &Pal, name: &str, scope: opencode_kit::model::EnvSecretSco
 /// apart (the subtitle's line at least 16 tall), on the hover overlay with a 0.5 hairline in
 /// `border-base`.
 pub fn card(p: &Pal, title: &str, subtitle: String) -> El {
-    let sub = row().key("subtitle").w_full().min_h(16.0).center_y().child(text(subtitle).font(CARD_SUBTITLE).color(p.muted).truncate_fade());
-    card_frame(p, p.hover, title, sub)
+    card_frame(p, p.hover, title, file_subtitle(p, subtitle))
+}
+
+fn file_subtitle(p: &Pal, subtitle: String) -> El {
+    row().key("subtitle").w_full().min_h(16.0).center_y()
+        .child(text(subtitle).font(CARD_SUBTITLE).color(p.muted).truncate_fade())
+}
+
+/// Reuse the composer's exact two lines while its surface morphs into a queue row.
+pub fn file_caption(p: &Pal, name: &str, folder: bool) -> El {
+    if !folder { return card_ink(p, name, file_subtitle(p, type_label(name))); }
+    let sub = card_icon_subtitle(p, &ic::FOLDER, opencode_i18n::t!("deepLink.open.folder").to_owned());
+    card_ink(p, name, sub)
 }
 
 /// An upload's card (`editor.tsx:880-890`): its file's name over the progress ring and the
@@ -554,6 +681,14 @@ pub fn progress_circle(p: &Pal, percent: u32) -> El {
     };
     let ring = |from: f32, to: f32, color: rune::Color| rune::Shape::new().view_box(SIZE, SIZE).stroke_with(arc(from, to), false, STROKE, rune::LineCap::Butt, color);
     let done = (percent.min(100) as f32) / 100.0;
+    // Settled software renderers paint the exact arc directly without rotated layers (`NeedsGpu::TurnedLayer`).
+    if crate::style::settled_software() {
+        let mut out = el().key("progress-circle").size(SIZE, SIZE).shape(ring(0.0, 1.0, p.q.layer4));
+        if done > 0.0 {
+            out = out.child(el().key("progress-arc").absolute(0.0, 0.0).size(SIZE, SIZE).shape(ring(0.0, done, p.icon)));
+        }
+        return out;
+    }
     let curve = || rune::Curve::tween(0.35, rune::Easing::cubic(0.65, 0.0, 0.35, 1.0));
     // A half turned `turn` of half a circle about the ring's centre, seen through the half at `x`.
     let half = |key: &'static str, x: f32, from: f32, turn: f32| {

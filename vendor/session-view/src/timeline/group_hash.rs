@@ -6,6 +6,8 @@
 //! content-complete (`detail_of`) per-message hashes keyed on the host's transcript version (and
 //! narrowing invalidation via `TimelineHost::transcript_changed_from`) makes unchanged rows O(1).
 
+pub(crate) mod plan;
+
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -19,12 +21,16 @@ use crate::TimelineHost;
 use crate::turns::{self, Step};
 
 /// Sessions kept hot in the thread-local cache (matches `projection::KEPT`).
+#[cfg(not(target_arch = "wasm32"))]
+const KEPT: usize = 32;
+#[cfg(target_arch = "wasm32")]
 const KEPT: usize = 8;
 /// Settled tool-part detail hashes kept per session, keyed by authoritative `Assistant::part_gen`.
 const PART_KEPT: usize = 256;
 const PART_REST_KEPT: usize = 64;
 
 pub(super) struct SessionCache {
+    pub(super) plans: plan::Plans,
     version: u64,
     edits: bool,
     script_diffs: bool,
@@ -45,6 +51,7 @@ impl SessionCache {
     fn new(version: u64, edits: bool, script_diffs: bool, flatten_cm: bool, t: &Transcript) -> Self {
         let n = t.messages.len();
         Self {
+            plans: plan::Plans::default(),
             version,
             edits,
             script_diffs,
@@ -73,6 +80,7 @@ impl SessionCache {
         self.per_msg.resize(n, None);
         self.per_msg_detail.clear();
         self.per_msg_detail.resize(n, None);
+        self.plans = plan::Plans::default();
         self.part_detail.clear();
         self.ranges.clear();
         self.detail_ranges.clear();
@@ -80,6 +88,7 @@ impl SessionCache {
 
     fn invalidate_from(&mut self, at: usize, version: u64, t: &Transcript) {
         let n = t.messages.len();
+        self.plans.invalidate_from(at);
         self.per_msg.truncate(at.min(self.per_msg.len()));
         self.per_msg.resize(n, None);
         self.per_msg_detail.truncate(at.min(self.per_msg_detail.len()));
@@ -169,6 +178,7 @@ pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
     CACHE.with(|cell| {
         super::lru::trim_kept_sessions(cell, kept, |sc| {
             if full_rest {
+                sc.plans.trim();
                 sc.part_detail.trim_to(PART_REST_KEPT);
                 if sc.ranges.capacity() > sc.ranges.len().max(8).saturating_mul(2) {
                     sc.ranges.shrink_to(sc.ranges.len());
@@ -178,6 +188,14 @@ pub(super) fn rest_trim(kept: &[(u64, String)], full_rest: bool) {
                 }
             }
         });
+    });
+}
+
+pub(super) fn forget_sessions(ids: &[String]) {
+    CACHE.with(|cell| {
+        if let Ok(mut m) = cell.try_borrow_mut() {
+            m.retain_and_shrink(|k, _| !ids.iter().any(|id| id == &k.1));
+        }
     });
 }
 
@@ -203,14 +221,21 @@ pub(super) fn of<S: TimelineHost>(
     flatten_cm: bool,
 ) -> u64 {
     let edits = script_diffs && detail.placement(crate::detail::Category::Edit) != crate::detail::Placement::Hidden;
+    // Stop changes foreground ownership before any part changes. Keep this bit
+    // outside the transcript cache; a closed step already hashes its completion.
+    let executing = group && s.timeline_tiles()
+        && matches!(t.messages[range.clone()].last(), Some(Message::Assistant(a)) if a.completed.is_none())
+        && s.is_session_executing(&t.session);
     let Some(version) = s.transcript_version(&t.session) else {
-        return hash_uncached(&t.messages[range], group);
+        return hash_uncached(&t.messages[range], group) ^ u64::from(executing);
     };
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
             if let Some(v) = entry.get_range(&range, group) {
+                s.record_cache_lookup(true);
                 return v;
             }
+            s.record_cache_lookup(false);
             let last_tool = (!group).then(|| last_tool_in(&t.messages[range.clone()])).flatten();
             let mut h = DefaultHasher::new();
             (range.end - range.start).hash(&mut h);
@@ -227,7 +252,7 @@ pub(super) fn of<S: TimelineHost>(
             entry.ranges.insert((range.start, range.end, group), combined);
             combined
         })
-    })
+    }) ^ u64::from(executing)
 }
 
 /// Content-complete hash of `range` for detailed rows (`Question`, `Subagent`, `Calls`, and open
@@ -253,8 +278,10 @@ pub(super) fn detail_of<S: TimelineHost>(
     CACHE.with_borrow_mut(|cache| {
         with_entry(cache, s, t, version, edits, script_diffs, flatten_cm, |entry| {
             if let Some(&v) = entry.detail_ranges.get(&(range.start, range.end)) {
+                s.record_cache_lookup(true);
                 return v;
             }
+            s.record_cache_lookup(false);
             let SessionCache { per_msg_detail, part_detail, detail_ranges, .. } = entry;
             let mut h = DefaultHasher::new();
             (range.end - range.start).hash(&mut h);
@@ -344,11 +371,14 @@ fn detail_assistant_hash(
 ) {
     (&a.id, a.completed, a.error(), a.text_phases(), a.parts.len()).hash(h);
     if let Some(f) = a.failure() {
-        (true, &f.kind, &f.message, f.retry_after_ms, &f.body).hash(h);
+        (true, &f.kind, &f.message, f.status, f.retry_after_ms, &f.body).hash(h);
     } else {
         false.hash(h);
     }
     for (pi, p) in a.parts.iter().enumerate() {
+        // A long assistant would evict its own prefix on every scan. Cache the
+        // first window; still hash every remaining part into the range digest.
+        if pi == PART_KEPT { part_detail = None; }
         let settled_tool = matches!(p, Part::Tool(t) if matches!(t.status, ToolStatus::Completed | ToolStatus::Error));
         let ph = match (part_detail.as_deref_mut(), settled_tool.then(|| a.part_gen(pi)).flatten()) {
             (Some(pd), Some(stamp)) => *pd.get_or_insert_with(stamp, || detail_part_hash(p)).0,
@@ -440,7 +470,7 @@ fn message_hash(m: &Message, trailing_from: Option<usize>) -> u64 {
                     let trailing = trailing_from.is_some_and(|from| pi >= from)
                         && a.text_phase(pi) != Some(TextPhase::Commentary);
                     if trailing {
-                        (2u8, !text.trim().is_empty()).hash(&mut h);
+                        (2u8, !text.is_blank()).hash(&mut h);
                     } else {
                         (2u8, text).hash(&mut h);
                     }
@@ -532,6 +562,20 @@ fn has_indented_fence(body: &str) -> bool {
     })
 }
 
+/// Table widths affect wrapping, but changes smaller than a painted pixel
+/// near the end of a split animation need not rebuild the whole reply.
+pub(super) fn block_width<S: TimelineHost>(s: &S) -> f32 {
+    if rune::memo::layout_with("timeline-estimate-width", |_| ()).is_some() {
+        let scale = crate::scroller::device_scale();
+        let bits = rune::memo::layout_with("timeline-area", move |r| {
+            let w = (r[2] - crate::style::sides()).max(0.0);
+            ((w * scale).round() / scale).min(crate::style::content_w()).to_bits()
+        });
+        if let Some(bits) = bits { return f32::from_bits(bits); }
+    }
+    crate::genui::width(s)
+}
+
 /// Resolves the `MarkdownStyle` width for `body` without subscribing plain prose or top-level
 /// code/diff replies to 1 px `layout_with` drag updates. Returns `(style_width, bool_code_overflow)`:
 /// when the second flag is `true`, `code_card` evaluates narrow-pane Wrap button visibility via a
@@ -543,34 +587,15 @@ pub(crate) fn markdown_width<S: TimelineHost>(s: &S, body: &str) -> (f32, bool) 
         || body.contains("\\[")
         || (has_fence && rune_kit::math::may_have_math_fence(body))
         || (body.contains('\n') && body.lines().any(|l| strip_container_prefix(l).trim_end() == "$"));
-    if may_have_table(body) || may_display_math || (has_fence && has_indented_fence(body)) {
+    if may_display_math || (has_fence && has_indented_fence(body)) {
         (crate::genui::width(s), false)
+    } else if may_have_table(body) {
+        (block_width(s), false)
     } else if has_fence && has_mermaid_fence(body) {
         (crate::genui::diagram_width(s), false)
     } else {
         (crate::style::content_w(), has_fence)
     }
-}
-
-pub(super) fn steps_have_mermaid_fence(steps: &[Step<'_>]) -> bool {
-    steps.iter().any(|st| match st {
-        Step::Thought { body, .. } | Step::Text { body } => has_mermaid_fence(body),
-        _ => false,
-    })
-}
-
-pub(super) fn steps_may_have_math(steps: &[Step<'_>]) -> bool {
-    steps.iter().any(|st| match st {
-        Step::Thought { body, .. } | Step::Text { body } => rune_kit::math::may_have_math(body),
-        _ => false,
-    })
-}
-
-pub(super) fn calls_busy(steps: &[Step<'_>], live: bool) -> bool {
-    live && steps.iter().any(|st| {
-        st.tool_ref()
-            .is_some_and(|t| matches!(t.status, ToolStatus::Pending | ToolStatus::Running))
-    })
 }
 
 pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64 {
@@ -579,6 +604,7 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
     for st in steps {
         if let Some(t) = st.tool_ref() {
             s.tool_row_action_version(t.id).hash(&mut h);
+            crate::tools::media::job_stamp(s, t.name, t.payload).hash(&mut h);
             has_images |= !t.files.is_empty();
             if t.name == "shell" || t.name == "bash" {
                 let call = crate::tools::Call::from_payload(t.id, t.name, t.status, t.payload);
@@ -591,22 +617,80 @@ pub(super) fn calls_aux_stamp<S: TimelineHost>(s: &S, steps: &[Step<'_>]) -> u64
         } else if let Step::Change { msg, script, index, .. } = st {
             s.tool_row_action_version(&crate::tools::script::change_id(msg, script, *index)).hash(&mut h);
         } else if let Step::Text { body } = st {
-            has_images |= body.contains("![");
+            has_images |= body.may_have_image();
         }
     }
     if has_images {
         let m = s.media_store();
-        (m.markdown.version(), m.viewing.as_ref().map(|v| v.id.as_str())).hash(&mut h);
+        (m.markdown.version(), m.media.version(), m.viewing.as_ref().map(|v| v.id.as_str())).hash(&mut h);
     }
     h.finish()
 }
 
-pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, bool, u64);
+pub(super) type LookStamp = (usize, u64, bool, bool, bool, u16, &'static str, [bool; 5], u64, [u64; 2]);
 pub(super) type BaseStamp<'a> = (&'a str, LookStamp, u64, [u32; 2], bool);
-pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 3], crate::detail::Detail, [bool; 6], u16);
-pub(super) type SubagentRowStamp = (Option<String>, bool, Option<(u8, Option<i64>, bool)>);
-pub(super) type GroupInnerStamp = (u64, u64, u64, u64);
-pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, Option<GroupInnerStamp>, u64, u64);
+pub(super) type TurnStamp<'a> = (BaseStamp<'a>, [u32; 4], crate::detail::Detail, [bool; 7], u16, u64);
+pub(super) type SubagentRowStamp = (Option<String>, bool, u64, Option<(u8, Option<i64>, bool)>);
+pub(super) type ToolsAuxStamp<'a> = (Option<&'a str>, u64, u64, u64);
+
+#[inline]
+fn tool_key_rest<'a>(k: &'a str, session: &str) -> Option<&'a str> {
+    k.strip_prefix("tool:").or_else(|| {
+        k.strip_prefix(crate::disclosure::DIFF_GAP_PREFIX)
+            .and_then(|r| r.strip_prefix(session))
+            .and_then(|r| r.strip_prefix(":tool:"))
+    })
+}
+
+#[inline]
+fn id_prefix_match(rest: &str, id: &str) -> bool {
+    rest.strip_prefix(id)
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/') || tail.starts_with('-'))
+}
+
+fn change_id_prefix_match(rest: &str, msg: &str, script: &str, index: usize) -> bool {
+    rest.strip_prefix(msg)
+        .and_then(|r| r.strip_prefix('-'))
+        .and_then(|r| r.strip_prefix(script))
+        .and_then(|r| r.strip_prefix("-file-"))
+        .and_then(|r| {
+            let digits = r.bytes().take_while(u8::is_ascii_digit).count();
+            (digits > 0 && r[..digits].parse::<usize>().ok() == Some(index)).then_some(&r[digits..])
+        })
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with('/') || tail.starts_with('-'))
+}
+
+/// Disclosure stamp for a standalone Calls row. Groups share their pre-collected IDs.
+pub(super) fn steps_disclosure_stamp(
+    expanded: &crate::disclosure::Disclosures, session: &str, steps: &[Step<'_>],
+) -> u64 {
+    expanded.stamp_matching(|k| key_matches_step(k, session, steps))
+}
+
+fn key_matches_step(k: &str, session: &str, steps: &[Step<'_>]) -> bool {
+    let Some(rest) = tool_key_rest(k, session) else { return false };
+    steps.iter().any(|st| match st {
+        Step::Change { msg, script, index, .. } => id_prefix_match(rest, script) || change_id_prefix_match(rest, msg, script, *index),
+        _ => st.tool_ref().is_some_and(|t| id_prefix_match(rest, t.id)),
+    })
+}
+
+/// True when any disclosure belonging to `steps` is mid-close (`Disclosure::Shutting`).
+pub(super) fn steps_has_shutting_disclosure(expanded: &crate::disclosure::Disclosures, session: &str, steps: &[Step<'_>]) -> bool {
+    expanded.any_shutting_matching(|k| key_matches_step(k, session, steps))
+}
+
+/// Row-scoped disclosure stamp for cached `Calls` / open `Group` rows from pre-collected IDs.
+pub(super) fn ids_disclosure_stamp(
+    expanded: &crate::disclosure::Disclosures, session: &str, group_key: Option<&str>, ids: &[Box<str>], exact: &[Box<str>],
+) -> u64 {
+    if expanded.none_touched() || (group_key.is_none() && ids.is_empty() && exact.is_empty()) { return 0; }
+    expanded.stamp_matching(|k| {
+        if group_key.is_some_and(|gk| k.strip_prefix(gk).is_some_and(|r| r.starts_with(":events:"))) { return true; }
+        if !exact.is_empty() && exact.iter().any(|e| &**e == k) { return true; }
+        !ids.is_empty() && tool_key_rest(k, session).is_some_and(|rest| ids.iter().any(|id| id_prefix_match(rest, id)))
+    })
+}
 
 /// Shared memo-key context computed once per [`super::RowSpec::build`] so `TurnText`, `Group`,
 /// `Events`, `Subagent`, `Question`, `Thought`, `Calls`, `User`, `TurnFooter`, and `TurnTail`
@@ -621,23 +705,11 @@ impl<'a> RowMemoContext<'a> {
     pub(super) fn tools_aux<'s, S: TimelineHost>(
         self,
         s: &'s S,
-        group_key: Option<&str>,
         steps: &[Step<'_>],
     ) -> ToolsAuxStamp<'s> {
-        let expanded = s.expanded();
-        let group_inner = group_key.map(|gk| {
-            (
-                expanded.stamp("r-"),
-                expanded.stamp_parts(gk, ":events:", ""),
-                expanded.stamp("ev-"),
-                s.shell_output_version(),
-            )
-        });
         (
             s.session_directory(self.base.0),
-            expanded.stamp("tool:"),
-            expanded.stamp("execute-details:"),
-            group_inner,
+            steps_disclosure_stamp(s.expanded(), self.base.0, steps),
             crate::copied::stamp(s),
             calls_aux_stamp(s, steps),
         )
@@ -658,28 +730,36 @@ pub(super) fn events_tile_stamp<S: TimelineHost>(
         for st in &steps {
             if let Some(e) = crate::activity::label::step_event(st)
                 && e.verb == crate::activity::events::Verb::Started
-                && let Some(sh) = e.shell.as_deref()
             {
-                s.shell_running(sh).hash(&mut h);
+                if let Some(id) = e.shell.as_deref() {
+                    (s.shell_running(id), s.shell_job_running(id)).hash(&mut h);
+                }
             }
         }
     }
     Some(h.finish())
 }
 
+fn hash_opt_str(v: Option<&str>) -> u64 {
+    v.map_or(0, |s| {
+        let mut h = DefaultHasher::new();
+        s.hash(&mut h);
+        h.finish().max(1)
+    })
+}
+
 pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &Step<'_>) -> SubagentRowStamp {
     let can_open = s.can_open_subagent();
-    if !s.timeline_tiles() {
-        let resolved = can_open
-            .then(|| crate::activity::label::step_event(step))
-            .flatten()
-            .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
-        return (resolved, can_open, None);
-    }
     let event = crate::activity::label::step_event(step);
-    let resolved = event
-        .as_ref()
-        .and_then(|e| s.resolve_subagent(session, e.session.as_deref(), e.title.as_deref().unwrap_or("")).map(str::to_owned));
+    let resolved = event.as_ref().and_then(|e| s.resolve_subagent(session, e.subagent_target()).map(str::to_owned));
+    if !s.timeline_tiles() {
+        let err = step.tool_ref().and_then(|t| {
+            let e = event.as_ref().filter(|e| e.error.is_none() && e.verb != crate::activity::events::Verb::Stopped)?;
+            let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
+            (e.failed || run.state == crate::subagent_card::State::Failed).then_some(run.error).flatten()
+        });
+        return (can_open.then_some(resolved).flatten(), can_open, hash_opt_str(err.as_deref()), None);
+    }
     if let Some(t) = step.tool_ref() {
         let run = s.subagent_run(session, t.id, resolved.as_deref(), t.status);
         let waiting = resolved.as_deref().is_some_and(|c| s.subagent_waiting(c));
@@ -688,19 +768,20 @@ pub(super) fn subagent_row_stamp<S: TimelineHost>(s: &S, session: &str, step: &S
             crate::subagent_card::State::Done => 2,
             crate::subagent_card::State::Failed => 3,
             crate::subagent_card::State::Steered => 4,
+            crate::subagent_card::State::Stopped => 5,
         } | (u8::from(run.result.is_some() || !run.steps.is_empty()) << 4);
         let live = event
             .as_ref()
             .is_some_and(|e| crate::activity::event_row::subagent_timer_live(e, run.state, waiting));
         let ms = crate::activity::tiles::stamp_ms(s.knobs(), run.ms, live);
-        (resolved, can_open, Some((tag, ms, waiting)))
+        (resolved, can_open, hash_opt_str(run.error.as_deref()), Some((tag, ms, waiting)))
     } else {
         let ms = resolved
             .as_deref()
             .map(|c| s.subagent_run(session, "", Some(c), &ToolStatus::Completed))
             .filter(|run| run.state != crate::subagent_card::State::Running)
             .and_then(|run| run.ms);
-        (resolved, can_open, Some((0, ms, false)))
+        (resolved, can_open, 0, Some((0, ms, false)))
     }
 }
 

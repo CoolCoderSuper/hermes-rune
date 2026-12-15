@@ -17,17 +17,22 @@
 
 mod blocks;
 mod heights;
+mod label_settle;
 mod labels;
 pub mod codemode;
 mod view;
+pub(crate) mod plan;
 
 pub use blocks::{block_row, calls, calls_row, events as events_row, file_run_head_is_card, subagent as subagent_row, thought_row, thoughts};
+pub(crate) use blocks::thought_row_with_stream;
 pub use codemode::{output_after_from_script, script_output_for_blocks, script_output_for_steps, script_placement_locs};
 pub use heights::press_group;
+pub(crate) use label_settle::{group_settling, has_due_settle, next_settle_due, note_live_slice, settle_due};
 pub use labels::{Label, label};
-pub use view::{group, group_disclosure_key};
+pub use view::{group, group_disclosure_key, group_step_path};
+pub(crate) use view::planned_group;
 
-use opencode_kit::model::{Assistant, Attachment, Notice, Part, ToolFileSummary, ToolPayload, ToolStatus, ToolSummary};
+use opencode_kit::model::{Assistant, Attachment, Notice, Part, ProseText, ReasoningText, ToolFileSummary, ToolPayload, ToolStatus, ToolSummary};
 
 use crate::activity::{events, rules};
 use crate::detail::{Category, Detail, Placement};
@@ -64,17 +69,17 @@ impl<'a> ToolRef<'a> {
 /// One step inside a group, or on its own row.
 #[derive(Debug)]
 pub enum Step<'a> {
-    Thought { msg: &'a str, index: usize, body: &'a str, took_ms: Option<i64>, started: i64 },
+    Thought { msg: &'a str, index: usize, body: &'a ReasoningText, took_ms: Option<i64>, started: i64 },
     Tool { id: &'a str, name: &'a str, status: &'a ToolStatus, files: &'a [Attachment], payload: &'a ToolPayload },
     /// A synthetic tool call or script error flattened from a Code Mode `execute` part (`opencode#67341`).
     Synthetic(std::rc::Rc<codemode::SyntheticTool>),
     Notice(&'a Notice),
-    Text { body: &'a str },
+    Text { body: &'a ProseText },
     Change { msg: &'a str, script: &'a str, index: usize, file: &'a ToolFileSummary, payload: &'a ToolPayload },
 }
 
 impl<'a> Step<'a> {
-    fn thought(msg: &'a str, index: usize, body: &'a str, started: i64, completed: Option<i64>) -> Self {
+    fn thought(msg: &'a str, index: usize, body: &'a ReasoningText, started: i64, completed: Option<i64>) -> Self {
         let took_ms = completed.filter(|_| started > 0).map(|c| (c - started).max(0));
         Step::Thought { msg, index, body, took_ms, started }
     }
@@ -157,7 +162,7 @@ impl Loc {
 pub enum Block<'a> {
     /// Folded thoughts, tool calls, notices and commentary; `at`: each step's [`Loc`].
     Group { key: String, steps: Vec<Step<'a>>, at: Vec<Loc> },
-    Text { key: String, body: &'a str, msg: usize, part: usize, live: bool },
+    Text { key: String, body: &'a ProseText, msg: usize, part: usize, live: bool },
     /// Background shells started together, or reporting back one after another, as one events
     /// row (`groupContent`'s `events`, `groupNotices`): "Started 2 shells".
     Events { key: String, steps: Vec<Step<'a>>, at: Vec<Loc> },
@@ -214,8 +219,13 @@ impl<'a, 'd> GroupAccum<'a, 'd> {
     fn flush(&mut self) {
         let seeded = self.key.take().filter(|k| k.len() > 2);
         if !self.group.is_empty() {
-            let loc = self.at.first().copied().unwrap_or(Loc { entry: 0, part: 0, kind: LocKind::Direct });
-            let key = seeded.unwrap_or_else(|| format!("c-{}", fallback_step_id(self.scope, loc)));
+            // A thought-only group still draws the same disclosure as the live tail.
+            let key = if all_thoughts(&self.group) {
+                thought_row_key(&self.group, &self.at, self.scope)
+            } else {
+                let loc = self.at.first().copied().unwrap_or(Loc { entry: 0, part: 0, kind: LocKind::Direct });
+                seeded.unwrap_or_else(|| format!("c-{}", fallback_step_id(self.scope, loc)))
+            };
             self.out.push(Block::Group { key, steps: std::mem::take(&mut self.group), at: std::mem::take(&mut self.at) });
         }
     }
@@ -238,22 +248,19 @@ impl<'a, 'd> GroupAccum<'a, 'd> {
 
     /// The finished thoughts the rows so far end on, at or after `tail_floor`, with nothing after
     /// them, taken off: the open group's last steps, or the row of thoughts last pushed
-    /// (`trailingThoughts`, `projection.ts:632-637`), and the key they stood under. A live thought
-    /// row keeps the activity group's key (`c-`) it becomes when a call follows, and the group keeps it.
-    fn take_tail(&mut self, tail_floor: u32) -> (Vec<Step<'a>>, Vec<Loc>, Option<String>) {
+    /// (`trailingThoughts`, `projection.ts:632-637`).
+    fn take_tail(&mut self, tail_floor: u32) -> (Vec<Step<'a>>, Vec<Loc>) {
         if self.group.is_empty() {
             if !matches!(self.out.last(), Some(Block::Thought { live: false, at: locs, .. }) if locs.last().is_some_and(|l| l.entry >= tail_floor)) {
-                return (Vec::new(), Vec::new(), self.key.take());
+                return (Vec::new(), Vec::new());
             }
             return match self.out.pop() {
-                Some(Block::Thought { key: k, steps, at: locs, .. }) => (steps, locs, Some(k)),
-                _ => (Vec::new(), Vec::new(), self.key.take()),
+                Some(Block::Thought { steps, at, .. }) => (steps, at),
+                _ => (Vec::new(), Vec::new()),
             };
         }
         let from = self.group.iter().zip(self.at.iter()).rposition(|(s, loc)| !matches!(s, Step::Thought { .. }) || loc.entry < tail_floor).map_or(0, |i| i + 1);
-        let (tail_at, tail) = (self.at.split_off(from), self.group.split_off(from));
-        // Only a group of thoughts alone hands its key on; one a call remains in keeps it.
-        (tail, tail_at, (from == 0).then(|| self.key.take()).flatten())
+        (self.group.split_off(from), self.at.split_off(from))
     }
 
     /// Places one direct or flattened tool step according to `self.detail` (`turnRows`, `opencode#67341`).
@@ -265,7 +272,14 @@ impl<'a, 'd> GroupAccum<'a, 'd> {
         let loc = Loc { entry: mi as u32, part: pi as u32, kind: loc_kind };
         let id = if t.id.is_empty() { fallback_step_id(self.scope, loc) } else { t.id.to_owned() };
         let failed = rules::failed_summary(t.name, t.status, sum);
-        let placement = self.detail.placement(rule.category);
+        // Claimed results replace standalone notices, even when the Tools group is hidden.
+        let placement = if t.name == "wait" {
+            let claimed = *t.status == ToolStatus::Completed && sum.wait_output() != opencode_kit::model::WaitOutput::StatusOnly;
+            if !claimed && !failed { return; }
+            Placement::Separate
+        } else {
+            self.detail.placement(rule.category)
+        };
         if rule.category == Category::Subagents {
             if placement != Placement::Hidden {
                 self.flush();
@@ -310,7 +324,7 @@ impl<'a, 'd> GroupAccum<'a, 'd> {
             let stem = if !msg.is_empty() || !id.is_empty() { format!("{msg}-{id}-f{k}") } else { fallback_step_id(self.scope, loc) };
             let step = Step::Change { msg, script: id, index: k, file, payload };
             if placement == Placement::Grouped {
-                if self.group.is_empty() { self.key = Some(format!("c-{stem}")); }
+                if self.key.is_none() { self.key = Some(format!("c-{stem}")); }
                 self.group.push(step);
                 self.at.push(loc);
                 continue;
@@ -404,8 +418,32 @@ pub fn fold_with_flags<'a>(
     script_diffs: bool,
     flatten_code_mode: bool,
 ) -> Vec<Block<'a>> {
+    fold_turn(scope, entries, Phase::of(entries, live, false), detail, script_diffs, flatten_code_mode)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Phase { Live, Interrupted, Settled }
+
+impl Phase {
+    pub(crate) fn of(entries: &[Entry], live: bool, stopped: bool) -> Self {
+        if stopped || aborted(entries) { Self::Interrupted } else if live { Self::Live } else { Self::Settled }
+    }
+}
+
+fn aborted(entries: &[Entry]) -> bool {
+    entries.iter().rev().find_map(|e| match e {
+        Entry::Step(a) => Some(a.failure().is_some_and(|f| crate::timeline::interrupted(&f.kind))),
+        _ => None,
+    }).unwrap_or(false)
+}
+
+pub(crate) fn fold_turn<'a>(
+    scope: (&str, usize), entries: &[Entry<'a>], phase: Phase, detail: &Detail,
+    script_diffs: bool, flatten_code_mode: bool,
+) -> Vec<Block<'a>> {
+    let live = phase == Phase::Live;
     let execute_block = script_diffs && !flatten_code_mode;
-    let commentary = commentary(entries, !live);
+    let commentary = commentary(entries, phase == Phase::Settled);
     let mut acc = GroupAccum::new(scope, detail);
     let last = entries.iter().rposition(|e| matches!(e, Entry::Step(_)));
     let (mut ends_on_thought, mut tail_floor) = (false, 0u32);
@@ -437,7 +475,7 @@ pub fn fold_with_flags<'a>(
                 // `joins` in `packages/session-ui/src/timeline-next/projection.ts:952-970`) so
                 // consecutive silent wakes fold into one `N Notices` row.
                 if all_thoughts(&acc.group) { acc.flush(); }
-                if acc.group.is_empty() {
+                if acc.key.is_none() {
                     let id = if n.id.is_empty() { fallback_step_id(scope, loc) } else { n.id.clone() };
                     acc.key = Some(format!("c-{id}"));
                 }
@@ -446,6 +484,7 @@ pub fn fold_with_flags<'a>(
                 continue;
             }
             Entry::Skip => continue,
+            Entry::Idle if phase == Phase::Interrupted && last.is_some_and(|i| mi > i) => continue,
             Entry::Idle => { ends_on_thought = false; tail_floor = mi as u32 + 1; continue; }
             Entry::Step(a) => *a,
         };
@@ -461,17 +500,15 @@ pub fn fold_with_flags<'a>(
                     let n = texts;
                     texts += 1;
                     // An empty text part shows nothing, live or not: its row arrives with its first words.
-                    if text.trim().is_empty() { continue; }
+                    if text.is_blank() { continue; }
                     ends_on_thought = false;
-                    let loc = Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Direct };
-                    let msg_stem = if a.id.is_empty() { fallback_step_id(scope, loc) } else { a.id.clone() };
-                    let placement = if commentary.binary_search(&(mi, pi)).is_ok() { detail.placement(Category::Commentary) } else { Placement::Separate };
+                    let (loc, placement, key) = text_placement_and_key(scope, &commentary, detail, &a.id, (mi, pi, n));
                     match placement {
                         Placement::Hidden => {}
-                        Placement::Grouped => acc.push_grouped(|| format!("c-{msg_stem}-t{n}"), Step::Text { body: text }, loc),
+                        Placement::Grouped => acc.push_grouped(|| key, Step::Text { body: text }, loc),
                         Placement::Separate => {
                             acc.flush();
-                            acc.out.push(Block::Text { key: format!("t-{msg_stem}-{n}"), body: text, msg: mi, part: pi, live: is_last });
+                            acc.out.push(Block::Text { key, body: text, msg: mi, part: pi, live: is_last });
                         }
                     }
                 }
@@ -490,16 +527,16 @@ pub fn fold_with_flags<'a>(
                     // A thought that ended with no words still ends the running turn: it reads as
                     // Thinking until the next part arrives, rather than leaving its row for a
                     // moment before that part takes it. Grouped falls through and `take_tail`
-                    // peels trailing thoughts into `TurnTail`.
-                    if !grouped && is_last && (completed.is_none() || text.trim().is_empty()) {
-                        let (mut steps, mut locs, _kept) = acc.take_tail(tail_floor);
+                    // peels nonblank thoughts into their own measured row.
+                    if !grouped && is_last && (completed.is_none() || text.is_blank()) {
+                        let (mut steps, mut locs) = acc.take_tail(tail_floor);
                         acc.flush();
                         steps.push(step);
                         locs.push(loc);
                         acc.out.push(Block::Thought { key: thought_row_key(&steps, &locs, scope), steps, at: locs, live: true });
                         continue;
                     }
-                    if text.trim().is_empty() {
+                    if text.is_blank() {
                         // It still seeds the activity group's key, as it did while it ran, so
                         // the group a call after it opens is the row its Thinking stood on.
                         if grouped && acc.group.is_empty() && acc.key.is_none() {
@@ -540,6 +577,14 @@ pub fn fold_with_flags<'a>(
                     let rule = rules::rule_summary(name, sum);
                     if rule.hidden { continue; }
                     if rules::stopped_summary(status, sum) && sum.input.empty_input {
+                        // Reserve the original slot even when its first call no longer paints.
+                        if acc.key.is_none() && name != "wait" && !rule.alone && rule.category != Category::Subagents
+                            && detail.placement(rule.category) == Placement::Grouped
+                        {
+                            let loc = Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Direct };
+                            let stem = if id.is_empty() { fallback_step_id(scope, loc) } else { id.to_owned() };
+                            acc.key = Some(format!("c-{stem}"));
+                        }
                         if script_diffs { acc.place_changes((mi, pi), (&a.id, id, name, status, payload)); }
                         continue;
                     }
@@ -560,18 +605,17 @@ pub fn fold_with_flags<'a>(
                 }
             }
         }
-        if halted {
+        if halted && !(phase == Phase::Interrupted && Some(mi) == last) {
             ends_on_thought = false;
             tail_floor = mi as u32 + 1;
         }
     }
-    // When Thinking stands apart (Separate), the trailing thoughts read as a live Thinking row.
-    // When Grouped (default), the unified status lane (`TurnTail`) owns and expands the trailing
-    // thoughts in place, so they never duplicate inside the activity group above it.
-    let (tail, tail_at, _kept) = if live && ends_on_thought { acc.take_tail(tail_floor) } else { (Vec::new(), Vec::new(), None) };
+    let (tail, tail_at) = if phase != Phase::Settled && ends_on_thought { acc.take_tail(tail_floor) } else { (Vec::new(), Vec::new()) };
     acc.flush();
-    if !tail.is_empty() && detail.placement(Category::Thinking) == Placement::Separate {
-        acc.out.push(Block::Thought { key: thought_row_key(&tail, &tail_at, scope), steps: tail, at: tail_at, live: true });
+    // A grouped thought with ink owns the same measured disclosure as a separate
+    // thought. Stop only retires its shimmer; the clip and sticky anchor stay put.
+    if !tail.is_empty() {
+        acc.out.push(Block::Thought { key: thought_row_key(&tail, &tail_at, scope), steps: tail, at: tail_at, live });
     }
     acc.out
 }
@@ -581,6 +625,50 @@ pub fn fold_with_flags<'a>(
 /// from watches, subagents and jobs add idle-bounded runs to it, and each run keeps its own answer
 /// out of the activity group. A run an idle marker closed is settled; the turn's last run is
 /// settled once the turn is (`settled`). Sorted, for `binary_search`.
+#[inline]
+fn text_placement_and_key(
+    scope: (&str, usize),
+    commentary: &[(usize, usize)],
+    detail: &Detail,
+    a_id: &str,
+    (mi, pi, n): (usize, usize, usize),
+) -> (Loc, Placement, String) {
+    let loc = Loc { entry: mi as u32, part: pi as u32, kind: LocKind::Direct };
+    let stem = if a_id.is_empty() { fallback_step_id(scope, loc) } else { a_id.to_owned() };
+    let placement = if commentary.binary_search(&(mi, pi)).is_ok() {
+        detail.placement(Category::Commentary)
+    } else {
+        Placement::Separate
+    };
+    let (prefix, sep) = if placement == Placement::Separate { ("t", "-") } else { ("c", "-t") };
+    (loc, placement, format!("{prefix}-{stem}{sep}{n}"))
+}
+
+/// Returns `(entry_offset, part_index, row_key)` of the last non-blank `Part::Text` in `entries`
+/// that emits a top-level `Block::Text` (`Placement::Separate`).
+pub(crate) fn last_separate_text(
+    scope: (&str, usize),
+    entries: &[Entry<'_>],
+    settled: bool,
+    detail: &Detail,
+) -> Option<(usize, usize, String)> {
+    let comm = commentary(entries, settled);
+    for (mi, e) in entries.iter().enumerate().rev() {
+        let Entry::Step(a) = e else { continue };
+        let mut rem = a.parts.iter().filter(|p| matches!(p, Part::Text { .. })).count();
+        for (pi, part) in a.parts.iter().enumerate().rev() {
+            let Part::Text { text } = part else { continue };
+            rem -= 1;
+            if text.is_blank() { continue; }
+            let (_, placement, key) = text_placement_and_key(scope, &comm, detail, &a.id, (mi, pi, rem));
+            if placement == Placement::Separate {
+                return Some((mi, pi, key));
+            }
+        }
+    }
+    None
+}
+
 fn commentary(entries: &[Entry], settled: bool) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut from = 0;
@@ -625,10 +713,10 @@ fn run_commentary(entries: &[Entry], run: std::ops::Range<usize>, settled: bool,
     }
     let slice = &out[start..];
     let has_answer = parts().any(|(at, p, _)| {
-        matches!(p, Part::Text { text } if !text.trim().is_empty()) && slice.binary_search(&at).is_err()
+        matches!(p, Part::Text { text } if !text.is_blank()) && slice.binary_search(&at).is_err()
     });
-    if settled && !has_answer {
-        let last_visible = parts().rfind(|(_, p, _)| matches!(p, Part::Text { text } if !text.trim().is_empty())).map(|(at, _, _)| at);
+    if settled && !has_answer && !aborted(&entries[run.clone()]) {
+        let last_visible = parts().rfind(|(_, p, _)| matches!(p, Part::Text { text } if !text.is_blank())).map(|(at, _, _)| at);
         if let Some(answer) = last_visible
             && let Some(i) = out[start..].iter().position(|t| *t == answer)
         {
@@ -651,6 +739,7 @@ pub fn tool_title(name: &str) -> &str {
         "subagent" | "task" => t!("ui.tool.agent.default"),
         "shell" | "bash" => t!("ui.tool.shell"),
         "execute" => t!("ui.tool.execute"),
+        "wait" => t!("rune.session.jobResult"),
         "edit" => t!("ui.messagePart.title.edit"),
         "write" => t!("ui.messagePart.title.write"),
         "patch" | "apply_patch" => t!("ui.tool.patch"),
@@ -708,4 +797,3 @@ fn named_skill(st: &Step) -> bool {
 fn source_call_id<'a>(st: &'a Step<'a>) -> Option<&'a str> {
     st.tool_ref().and_then(|t| t.summary().source_call_id())
 }
-

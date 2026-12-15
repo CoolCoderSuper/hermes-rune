@@ -111,9 +111,14 @@ fn script_summary<S: TimelineHost>(s: &S, session: &str, id: &str) -> ScriptSumm
             let first_line = sum.input.code_first_line().map(crate::tools::plain::one_line);
             let has_code = sum.input.has_code;
             let has_call_result = !has_code && {
-                let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
-                let has_err = call.summary().error().is_some_and(|e| !e.is_empty()) && *status == ToolStatus::Error;
-                has_err || has_clean_text(Some(crate::tools::output(&call)), id)
+                let has_err = sum.error().is_some_and(|e| !e.is_empty()) && *status == ToolStatus::Error;
+                let has_out = if *status == ToolStatus::Running {
+                    let call = crate::tools::Call::from_payload(cid, "execute", status, payload);
+                    has_clean_text(Some(&crate::tools::output(&call)), id)
+                } else {
+                    sum.has_clean_output() && !sum.is_bg_placeholder()
+                };
+                has_err || has_out
             };
             ScriptSummary { first_line, has_code, has_call_result }
         })
@@ -125,9 +130,24 @@ fn script_summary<S: TimelineHost>(s: &S, session: &str, id: &str) -> ScriptSumm
 fn extract_code(payload: &ToolPayload) -> Option<String> {
     let inp = payload.input();
     let raw = inp["code"].as_str()?;
-    let norm = raw.replace("\r\n", "\n").replace('\r', "\n");
+    // Most code has no `\r`: borrow it as-is; otherwise fold `\r\n` and lone `\r` in one pass.
+    let norm: Cow<'_, str> = if raw.contains('\r') { normalize_newlines(raw).into() } else { raw.into() };
     let trimmed = norm.trim_matches('\n').trim_end();
     (!trimmed.trim().is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Single-pass `\r\n` / `\r` -> `\n` (same result as `.replace("\r\n", "\n").replace('\r', "\n")`).
+fn normalize_newlines(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(i) = rest.find('\r') {
+        out.push_str(&rest[..i]);
+        out.push('\n');
+        rest = &rest[i + 1..];
+        rest = rest.strip_prefix('\n').unwrap_or(rest);
+    }
+    out.push_str(rest);
+    out
 }
 
 fn extract_call_result(
@@ -290,10 +310,10 @@ fn render_notice<S: TimelineHost>(s: &S, p: &Pal, style: NoticeStyle, row_key: &
     let full_label = outcome_label(ctx.outcome);
     let sum = script_summary(s, ctx.session, ctx.job_id);
     let expandable = sum.has_code || has_clean_text(ctx.notice_body, ctx.job_id) || sum.has_call_result;
-    let key = format!("ev-{}", ctx.notice_id);
+    let key = ["ev-", ctx.notice_id].concat();
     let open = s.expanded().contains(&key);
     let shutting = crate::disclosure::is_shutting(s, &key);
-    let words = sum.first_line.as_ref().map_or_else(|| full_label.clone(), |c| format!("{full_label} {c}"));
+    let words = sum.first_line.as_ref().map_or_else(|| full_label.clone(), |c| [full_label.as_str(), " ", c.as_str()].concat());
     let (base_trigger, wrap_row) = match style {
         NoticeStyle::Tiled(opts) => {
             let pres = tiles::present_script(p, ctx.outcome, opts.status);
@@ -346,7 +366,7 @@ fn render_notice<S: TimelineHost>(s: &S, p: &Pal, style: NoticeStyle, row_key: &
     let body_shown = open || shutting;
     let (trigger, open_args) = if expandable {
         let fold_row = row_key.to_owned();
-        let hold = format!("{row_key}/trigger");
+        let hold = [row_key, "/trigger"].concat();
         let (press_key, press_row, press_hold, args) = if body_shown {
             (key.clone(), fold_row.clone(), hold.clone(), Some((key, fold_row, hold)))
         } else {
@@ -359,7 +379,7 @@ fn render_notice<S: TimelineHost>(s: &S, p: &Pal, style: NoticeStyle, row_key: &
             .on_press(crate::disclosure::set_in_row::<S>(press_key, false, press_row, press_hold, 0.0));
         (trigger, args)
     } else {
-        let args = body_shown.then(|| (key, row_key.to_owned(), format!("{row_key}/trigger")));
+        let args = body_shown.then(|| (key, row_key.to_owned(), [row_key, "/trigger"].concat()));
         let trigger = base_trigger.hover(rune::Color::TRANSPARENT).disabled(true).focusable(false).role("status").label(words);
         (trigger, args)
     };
