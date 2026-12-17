@@ -1,9 +1,9 @@
 #[cfg(windows)]
 mod browser;
 mod composer;
-mod questions;
 mod deliveries;
 mod messages;
+mod questions;
 pub use messages::MessageNav;
 mod sidebar;
 mod tasks;
@@ -102,10 +102,14 @@ static PAGE_NOTE: Icon = Icon {
     body: r#"<path d="M2.5 2.5h11v8h-6l-3 3v-3h-2zM5 5.7h6M5 7.8h4" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-fn embedded_png(bytes: &[u8]) -> Pixels {
-    let image = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
+fn decode_png(bytes: &[u8]) -> image::RgbaImage {
+    image::load_from_memory_with_format(bytes, image::ImageFormat::Png)
         .expect("decode embedded Hermes artwork")
-        .into_rgba8();
+        .into_rgba8()
+}
+
+fn embedded_png(bytes: &[u8]) -> Pixels {
+    let image = decode_png(bytes);
     Pixels::from_rgba(image.width(), image.height(), image.into_raw())
 }
 
@@ -535,9 +539,41 @@ fn content(s: &Desktop, palette: &Pal) -> El {
         )
 }
 
+fn welcome_art() -> Pixels {
+    fn load(pixels: &Pixels) {
+        let image = decode_png(include_bytes!("../assets/hermes-welcome.png"));
+        pixels.set_gpu_only(image.width(), image.height(), image.into_raw());
+    }
+
+    let pixels = Pixels::new();
+    load(&pixels);
+    pixels.on_reload(load);
+    pixels
+}
+
+#[test]
+fn welcome_art_releases_cpu_pixels_and_reloads_after_eviction() {
+    use rune::image::pixels::{Backing, ImageAtlas};
+
+    let art = welcome_art();
+    let original = art.to_rgba().unwrap();
+    let mut atlas = ImageAtlas::default();
+    atlas.set_backing(Backing::Gpu);
+    let slot = atlas.place(&art, [400.0, 400.0]).unwrap();
+    atlas.drain_page_uploads(slot.page, false, |_, _, _, _, _| {});
+    assert!(art.to_rgba().is_none());
+
+    for _ in 0..2 {
+        atlas.invalidate();
+        assert!(art.to_rgba().as_ref() == Some(&original));
+        atlas.drain_page_uploads(slot.page, true, |_, _, _, _, _| {});
+        assert!(art.to_rgba().is_none());
+    }
+}
+
 fn welcome() -> El {
     static ART: OnceLock<Pixels> = OnceLock::new();
-    let art = ART.get_or_init(|| embedded_png(include_bytes!("../assets/hermes-welcome.png")));
+    let art = ART.get_or_init(welcome_art);
     col()
         .key("welcome")
         .grow(1.0)
