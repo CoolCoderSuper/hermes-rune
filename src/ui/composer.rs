@@ -132,7 +132,8 @@ pub(super) fn composer(s: &Desktop) -> El {
         }))
         .children((!s.draft_images().is_empty()).then(|| image_previews(s)))
         .child(
-            el().key("composer-scroll")
+            col()
+                .key("composer-scroll")
                 .w_full()
                 .max_h(140.0)
                 .scroll(ScrollSpec::default())
