@@ -236,7 +236,7 @@ impl RowSpec {
                             h.finish()
                         };
                         let copied = (open || shutting).then(|| crate::copied::stamp(s));
-                        let async_ver = (has_math.then(|| row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| (s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation())));
+                        let async_ver = (has_math.then(|| row_height::math_row_version_tracked(&self.key)), has_mermaid.then(|| (s.diagrams().open_id(), crate::diagram::render_version())));
                         let ver = (turn_cx, content_hash, group.as_ref(), [live, *thinking, open, shutting], [pt.to_bits(), fade.to_bits()], copied, async_ver);
                         let ver_hash = stamp_cache::hash_content_ver(stamp_cache::TAG_THOUGHT, ver);
                         if let Some(w) = cache && !live {

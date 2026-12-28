@@ -763,7 +763,7 @@ pub(super) fn try_render_split<S: TimelineHost>(
                 super::group_hash::code_wrap_stamp(s.code_wrap_overrides(), row_key),
                 crate::genui::width(s).to_bits(), crate::genui::diagram_width(s).to_bits(),
                 crate::diagram::shown_id(), s.diagrams().hidden_in(settled),
-                (rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()),
+                (rune_kit::syntax::web_ready_generation(), crate::diagram::render_version()),
             ).hash(&mut h);
         }
         if info.settled_hints.has_img || info.settled_hints.has_link {

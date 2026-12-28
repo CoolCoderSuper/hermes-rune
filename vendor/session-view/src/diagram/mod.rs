@@ -1,4 +1,4 @@
-//! A diagram in a reply opens full size: the expand button on its card (shown on hover), a
+//! A diagram in a reply opens full size: the expand button on its card (beside the Code toggle), a
 //! double-click on it, or Space while the pointer is over it grows the card out of its place in
 //! the reply to fill the window over a scrim. There a mouse wheel, pinch, ⌘+ and ⌘− zoom it, two
 //! fingers or a drag pan it, ⌘0 fits it again, and Esc, Space or a click outside shrinks it back into its
@@ -9,11 +9,11 @@
 pub mod lightbox;
 mod flowchart;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 
-use rune::{El, Icon, Key, KeyEvent, Tx, el, icon};
+use rune::{El, Icon, Key, KeyEvent, Tx, col, el, icon, row, text};
 use rune_kit::{DiagramFrame, MarkdownStyle};
 use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
 
@@ -21,7 +21,7 @@ use crate::TimelineHost;
 use crate::focus::FocusExt;
 use crate::keymap::Bind;
 use crate::palette::Pal;
-use crate::style::INSTANT;
+use crate::style::{CODE, INSTANT, UI, readable};
 
 pub use lightbox::view;
 
@@ -79,6 +79,8 @@ enum Gesture {
 #[derive(Default)]
 pub struct Diagrams {
     seen: FxHashMap<u64, Seen>,
+    sources: Rc<FxHashSet<u64>>,
+    source_generation: u64,
     hovered: Option<u64>,
     open: Option<Open>,
     /// What the last view fitted the open diagram to: its scale at zoom 1, the window and the
@@ -87,13 +89,16 @@ pub struct Diagrams {
 }
 
 thread_local! {
+    // Markdown frame callbacks have no host argument. Snapshot the selection once per view.
+    static SOURCES: RefCell<Rc<FxHashSet<u64>>> = RefCell::default();
+    static SOURCE_GENERATION: Cell<u64> = const { Cell::new(0) };
     /// The diagram open full size, whose card in the reply hides while it is.
     static SHOWN: Cell<Option<u64>> = const { Cell::new(None) };
 }
 
 /// Called at the top of each view, before the timeline builds.
 pub fn prepare<S: TimelineHost>(s: &S) {
-    SHOWN.set(s.diagrams().open.as_ref().map(|o| o.id));
+    s.diagrams().prepare();
     s.media_store().begin_frame();
 }
 
@@ -102,13 +107,35 @@ pub fn shown_id() -> Option<u64> {
     SHOWN.get()
 }
 
-fn id_of(source: &str) -> u64 {
+// Both renderer readiness and a Code/Diagram switch can change a memoized row's height.
+pub(crate) fn render_version() -> u64 {
+    rune_kit::mermaid::web_ready_generation().wrapping_add(SOURCE_GENERATION.get())
+}
+
+fn id_of(scope: &str, index: usize, source: &str) -> u64 {
     let mut h = FxHasher::default();
-    source.hash(&mut h);
+    (scope, index, source).hash(&mut h);
     h.finish()
 }
 
 impl Diagrams {
+    fn prepare(&self) {
+        SHOWN.set(self.open_id());
+        SOURCES.with_borrow_mut(|sources| sources.clone_from(&self.sources));
+        SOURCE_GENERATION.set(self.source_generation);
+    }
+
+    fn toggle_source(&mut self, id: u64) {
+        let sources = Rc::make_mut(&mut self.sources);
+        if !sources.remove(&id) {
+            sources.insert(id);
+            if self.hovered == Some(id) {
+                self.hovered = None;
+            }
+        }
+        self.source_generation = self.source_generation.wrapping_add(1);
+    }
+
     pub fn is_open(&self) -> bool {
         self.open.is_some()
     }
@@ -240,30 +267,48 @@ pub fn key<S: TimelineHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
     true
 }
 
-/// The reply's diagram card `card`, with its expand button; `style` draws it again full size.
-pub fn frame<S: TimelineHost>(p: &Pal, card: El, d: &DiagramFrame<'_>, style: &Rc<MarkdownStyle>) -> El {
-    // An open fence can still be showing the last valid lines. Only reflow a complete diagram.
-    let card = if d.open { card } else { flowchart::card(d.source, style).unwrap_or(card) };
-    // Too wide at its least scale, the card takes its drawing's width and the column scrolls
-    // over it (`scroll_x` content is `max-content`, never narrower than the column); the expand
-    // button stays pinned to the column's edge, not the card's.
-    let card = el().key("diagram-scroll").w_full().scroll_x().scroll_edge_fade(SCROLL_FADE).child(card);
-    // Like packages/session-ui/src/components/markdown-code-machine.ts, a live
-    // drawing can be the last good lines, not the source currently arriving.
-    // Keep the scroll child mounted, but never register those bytes for preview.
-    let wrap = el().w_full().opacity_motion(INSTANT).child(card);
+/// A complete Mermaid fence can switch between its drawing and the original, selectable text.
+pub fn frame<S: TimelineHost>(
+    p: &Pal, card: El, d: &DiagramFrame<'_>, style: &Rc<MarkdownStyle>, scope: &str, offset: usize,
+) -> El {
+    // A live frame can show the last good lines. Wait for the full source before enabling actions.
     if d.open {
-        return wrap;
+        return scroll(card);
     }
-    let id = id_of(d.source);
-    let wrap = wrap.opacity(if SHOWN.get() == Some(id) { 0.0 } else { 1.0 });
+    let id = id_of(scope, offset + d.index, d.source);
+    let show_code = SOURCES.with_borrow(|sources| sources.contains(&id));
+    let body = if show_code {
+        let lines = readable(p, text(d.source.to_owned()).font(CODE).color(p.text).selectable(true));
+        el().w_full().radius(5.0).fill(p.code_bg).child(scroll(el().padding(12.0).child(lines)))
+    } else {
+        scroll(flowchart::card(d.source, style).unwrap_or(card))
+            .on_double_press(move |s: &mut S, tx: &mut Tx| { open(s, id, tx); })
+    };
+    let label = if show_code { "Diagram" } else { "Code" };
+    let toggle = el().key("diagram-toggle").h(25.0).px(8.0).radius(5.0).center()
+        .focus_default(p).hover(p.hover).press(p.pressed).hover_motion(INSTANT, INSTANT)
+        .role("button").label_static(label)
+        .help(if show_code { "Show Mermaid diagram" } else { "Show Mermaid code" })
+        .on_press(move |s: &mut S, tx: &mut Tx| {
+            s.diagrams_mut().toggle_source(id);
+            tx.instant();
+        })
+        .child(text(label).font(UI).color(p.accent));
+    let header = row().w_full().items_center().gap(4.0).pl(8.0)
+        .child(text("Mermaid").font(UI).color(p.muted).grow(1.0))
+        .child(toggle)
+        .child(button::<S>(p, id));
     let (source, style) = (Rc::<str>::from(d.source), style.clone());
-    wrap.hover_group_focus()
+    let body = el().w_full().opacity_motion(INSTANT).child(body)
+        .opacity(if SHOWN.get() == Some(id) { 0.0 } else { 1.0 })
         .on_layout_tx(move |s: &mut S, rect, tx| {
             s.diagrams_mut().seen.insert(id, Seen { rect, source: source.clone(), style: style.clone() });
             tx.live_only();
-        })
-        .on_hover_change(move |s: &mut S, on, tx| {
+        });
+    let body = if show_code {
+        body
+    } else {
+        body.on_hover_change(move |s: &mut S, on, tx| {
             if on {
                 s.diagrams_mut().hovered = Some(id);
             } else if s.diagrams().hovered == Some(id) {
@@ -271,14 +316,15 @@ pub fn frame<S: TimelineHost>(p: &Pal, card: El, d: &DiagramFrame<'_>, style: &R
             }
             tx.live_only();
         })
-        .on_double_press(move |s: &mut S, tx: &mut Tx| {
-            open(s, id, tx);
-        })
-        .child(button::<S>(p, id).pin(None, Some(8.0), Some(8.0), None))
+    };
+    col().w_full().gap(4.0).child(header).child(body)
+}
+
+fn scroll(card: El) -> El {
+    el().key("diagram-scroll").w_full().scroll_x().scroll_edge_fade(SCROLL_FADE).child(card)
 }
 
 fn button<S: TimelineHost>(p: &Pal, id: u64) -> El {
-    crate::style::hover_reveal(
         el().key("diagram-open")
             .size(25.0, 25.0)
             .radius(5.0)
@@ -295,6 +341,5 @@ fn button<S: TimelineHost>(p: &Pal, id: u64) -> El {
             .on_press(move |s: &mut S, tx: &mut Tx| {
                 open(s, id, tx);
             })
-            .child(icon(&EXPAND_ICON, 13.0).color(p.icon_muted)),
-    )
+            .child(icon(&EXPAND_ICON, 13.0).color(p.icon_muted))
 }

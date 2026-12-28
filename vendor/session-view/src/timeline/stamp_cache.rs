@@ -145,7 +145,7 @@ impl TimelineRowCtx {
             p.theme, p.generation, p.dark, p.forced, p.readable,
             opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
             [crate::style::hover_none(), settled_software, software_decorative_reduced, smooth_timeline, reduced_motion], s.transcript_source_id(),
-            [rune_kit::syntax::web_ready_generation(), rune_kit::mermaid::web_ready_generation()],
+            [rune_kit::syntax::web_ready_generation(), crate::diagram::render_version()],
         );
         let geom = [crate::style::content_w().to_bits(), crate::scroller::device_scale().to_bits()];
         let detail = s.timeline_detail();
@@ -218,7 +218,7 @@ fn compute_dynamic_hash<S: TimelineHost>(s: &S, session: &str) -> u64 {
         0usize.hash(&mut h);
     }
     s.copied_state().session_stamp(session).hash(&mut h);
-    (crate::diagram::shown_id(), s.diagrams().open_id(), rune_kit::mermaid::web_ready_generation()).hash(&mut h);
+    (crate::diagram::shown_id(), s.diagrams().open_id(), crate::diagram::render_version()).hash(&mut h);
     let m = s.media_store();
     (
         m.markdown.version(),

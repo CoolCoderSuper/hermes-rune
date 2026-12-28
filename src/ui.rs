@@ -552,6 +552,49 @@ fn welcome_art() -> Pixels {
 }
 
 #[test]
+fn mermaid_card_toggles_selectable_source_independently() {
+    use rune::{Env, Runtime};
+    use session_view::{diagram, style};
+
+    const SOURCE: &str = "flowchart LR\n  A[Start] --> B[End]";
+    let mut rt = Runtime::new(
+        Desktop::new(),
+        |s: &Desktop, _| {
+            diagram::prepare(s);
+            let reply = format!("```mermaid\n{SOURCE}\n```\n\n").repeat(2);
+            let p = pal(true);
+            col().w(600.0).child(style::markdown_tinted::<Desktop>(
+                &p, &reply, 1.0, false, p.text, 600.0,
+            ))
+        },
+        (640.0, 900.0),
+        Env::new(false, 1.0),
+    );
+    rt.frame(0.0);
+    assert_eq!(rt.find_all_by_role("button", "Code").len(), 2);
+    let (x, y) = rt.find("diagram-toggle").unwrap();
+    rt.pointer_down(x, y);
+    rt.pointer_up(x, y);
+    rt.frame(0.1);
+    assert_eq!(rt.find_all_by_role("button", "Code").len(), 1);
+    let toggle = rt.find_by_role("button", "Diagram").unwrap();
+    let [left, top, _, _] = rt.elements().into_iter().find(|e| {
+        e.text.as_deref().is_some_and(|t| t.trim_end() == SOURCE)
+    }).expect("original source including indentation").rect;
+    rt.pointer_down(left + 1.0, top + 8.0);
+    rt.pointer_move(left + 60.0, top + 8.0);
+    rt.pointer_up(left + 60.0, top + 8.0);
+    assert!(rt.selected_text().is_some_and(|t| t.starts_with("flow")));
+
+    let [x, y, w, h] = toggle.rect;
+    rt.pointer_down(x + w / 2.0, y + h / 2.0);
+    rt.pointer_up(x + w / 2.0, y + h / 2.0);
+    rt.frame(0.2);
+    assert_eq!(rt.find_all_by_role("button", "Code").len(), 2);
+    assert!(rt.find("diagram-open").is_some());
+}
+
+#[test]
 fn welcome_art_releases_cpu_pixels_and_reloads_after_eviction() {
     use rune::image::pixels::{Backing, ImageAtlas};
 

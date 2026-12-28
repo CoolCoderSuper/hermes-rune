@@ -166,7 +166,7 @@ impl RowSpec {
             [live, ui_on, claiming],
             [pt.to_bits(), reveal.to_bits()],
             dw,
-            body_scan.has(FLAG_FENCE).then(|| (body.with_str(|b| s.diagrams().hidden_in(paced_slice.map_or(b, |n| &b[..n]))), body_scan.has(FLAG_MERMAID).then(rune_kit::mermaid::web_ready_generation))),
+            body_scan.has(FLAG_FENCE).then(|| (body.with_str(|b| s.diagrams().hidden_in(paced_slice.map_or(b, |n| &b[..n]))), body_scan.has(FLAG_MERMAID).then(crate::diagram::render_version))),
             line,
             (copied, wrap, math_gen, pictures, chips, own, (code, videos, inline_media)),
         );

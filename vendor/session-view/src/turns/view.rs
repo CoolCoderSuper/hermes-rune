@@ -223,7 +223,7 @@ fn draw_group<S: TimelineHost>(
         let sight = (rising_tail && open).then(|| (session.to_owned(), key.to_owned(), plan.clone()));
         let flatten = s.flatten_code_mode();
         let media_ver = plan.deps.media_stamp(s, session);
-        let diagram_ver = plan.deps.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits()));
+        let diagram_ver = plan.deps.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), crate::diagram::render_version(), crate::genui::diagram_width(s).to_bits()));
         let script_file_ver = plan.deps.fallback.then(|| s.script_file_version(session));
         let text_ver = plan.deps.text_stamp(s);
         let version = (key, keys, flat, flatten, media_ver, diagram_ver, script_file_ver, text_ver);

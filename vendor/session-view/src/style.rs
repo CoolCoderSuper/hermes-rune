@@ -436,6 +436,7 @@ fn configure_markdown_offset<S: TimelineHost, H: rune_kit::markdown::HighlightIt
     let full = has_fence.then(|| wrap::shared_markdown_style(&style));
     let code_key = code_links_key(code_links.as_deref());
     let CodeWrap { default: wrap_default, scope: wrap_scope, overrides: wrap_overrides, overflow_frame } = code_wrap;
+    let diagram_scope = Rc::clone(&wrap_scope);
     let override_scope = wrap_overrides.is_some().then(|| Rc::clone(&wrap_scope));
     let MarkdownLinkOpts { check_can_open_session, instant_external, session: msg_session, message } = link_opts;
     let mut md = md
@@ -483,8 +484,14 @@ fn configure_markdown_offset<S: TimelineHost, H: rune_kit::markdown::HighlightIt
     };
     if let Some(full) = full {
         md = md
-            .diagram_frame(move |card, d| crate::diagram::frame::<S>(&pal, card, d, &full))
-            .diagram_frame_key((pal.theme, pal.generation, pal.dark, pal.forced, pal.readable, opencode_ui::readability::stamp(), opencode_i18n::locale().id(), crate::diagram::shown_id()));
+            .diagram_frame_key((
+                pal.theme, pal.generation, pal.dark, pal.forced, pal.readable,
+                opencode_ui::readability::stamp(), opencode_i18n::locale().id(),
+                crate::diagram::shown_id(), crate::diagram::render_version(), &diagram_scope, code_index_offset,
+            ))
+            .diagram_frame(move |card, d| {
+                crate::diagram::frame::<S>(&pal, card, d, &full, &diagram_scope, code_index_offset)
+            });
     }
     if let Some(ver) = S::reply_link_help_version() { md = md.link_help_key((code_key, &*tips, ver, opencode_i18n::locale().id())); }
     // A verified inline-code path shows its resolved target when workspace suffix search

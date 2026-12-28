@@ -189,7 +189,7 @@ impl Dependencies {
             s.copied_state().session_stamp(session), s.session_directory(session),
             self.links.then(|| s.code_links_version(session)),
             self.math.then(crate::timeline::math_version_tracked),
-            self.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), rune_kit::mermaid::web_ready_generation(), crate::genui::diagram_width(s).to_bits())),
+            self.diagram.then(|| (s.diagrams().open_id(), crate::diagram::shown_id(), crate::diagram::render_version(), crate::genui::diagram_width(s).to_bits())),
             self.media_stamp(s, session),
             self.text_stamp(s),
             super::code_wrap_stamp(s.code_wrap_overrides(), key),
