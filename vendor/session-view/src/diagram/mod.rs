@@ -7,6 +7,7 @@
 //! where it's read whole.
 
 pub mod lightbox;
+mod flowchart;
 
 use std::cell::Cell;
 use std::hash::{Hash, Hasher};
@@ -54,6 +55,7 @@ enum Phase {
 struct Open {
     id: u64,
     seen: Seen,
+    layout: Cell<Option<flowchart::Layout>>,
     phase: Phase,
     /// Times the fitted size.
     zoom: f32,
@@ -168,7 +170,7 @@ pub fn open<S: TimelineHost>(s: &mut S, id: u64, tx: &mut Tx) -> bool {
     let Some(seen) = s.diagrams().seen.get(&id).cloned() else { return false };
     tx.instant();
     let phase = if s.reduced_motion() { Phase::Open } else { Phase::Opening };
-    s.diagrams_mut().open = Some(Open { id, seen, phase, zoom: 1.0, pan: [0.0, 0.0], gesture: Gesture::Idle });
+    s.diagrams_mut().open = Some(Open { id, seen, layout: Cell::new(None), phase, zoom: 1.0, pan: [0.0, 0.0], gesture: Gesture::Idle });
     true
 }
 
@@ -240,6 +242,8 @@ pub fn key<S: TimelineHost>(s: &mut S, ev: &KeyEvent, tx: &mut Tx) -> bool {
 
 /// The reply's diagram card `card`, with its expand button; `style` draws it again full size.
 pub fn frame<S: TimelineHost>(p: &Pal, card: El, d: &DiagramFrame<'_>, style: &Rc<MarkdownStyle>) -> El {
+    // An open fence can still be showing the last valid lines. Only reflow a complete diagram.
+    let card = if d.open { card } else { flowchart::card(d.source, style).unwrap_or(card) };
     // Too wide at its least scale, the card takes its drawing's width and the column scrolls
     // over it (`scroll_x` content is `max-content`, never narrower than the column); the expand
     // button stays pinned to the column's edge, not the card's.

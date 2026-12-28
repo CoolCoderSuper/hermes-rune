@@ -13,7 +13,7 @@ use crate::TimelineHost;
 use crate::palette::Pal;
 
 /// Points of the card's padding (`rune_mermaid`'s card) on each side of its drawing.
-const CARD_PAD: f32 = 16.0;
+pub(super) const CARD_PAD: f32 = 16.0;
 /// The most a fitted drawing grows; past that only a mouse wheel, pinch or ⌘+ makes it bigger.
 const FIT_MAX: f32 = 2.0;
 /// The least and most the drawing draws at, as a multiple of its full size.
@@ -235,7 +235,10 @@ pub fn view<S: TimelineHost>(s: &S, p: &Pal, cx: &Cx<S>) -> Vec<El> {
     let Some(o) = &s.diagrams().open else { return Vec::new() };
     let shell = cx.layout("zoomed").or_else(|| cx.layout("window")).unwrap_or([0.0, 0.0, 1280.0, 820.0]);
     let win = [shell[2], shell[3]];
-    let Some(drawing) = rune_kit::mermaid::drawing(&o.seen.source, &o.seen.style, room(win)[0]) else { return Vec::new() };
+    let width = room(win)[0];
+    let drawing = super::flowchart::preview(&o.seen.source, &o.seen.style, width, &o.layout)
+        .or_else(|| rune_kit::mermaid::drawing(&o.seen.source, &o.seen.style, width));
+    let Some(drawing) = drawing else { return Vec::new() };
     let fit = Fit { k: fit_scale(win, drawing.size), win, size: drawing.size };
     s.diagrams().fit.set(fit);
     let (card, k) = match o.phase {
